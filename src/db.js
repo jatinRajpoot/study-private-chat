@@ -123,7 +123,13 @@ function initDefaults() {
     chat_locked: 'false',
     allow_uploads: 'true',
     privacy_shield: 'true',
-    app_title: 'Private Duo Chat',
+    app_title: 'Study',
+    app_icon_preset: 'study',
+    perm_camera: 'true',
+    perm_microphone: 'true',
+    perm_location: 'true',
+    perm_phone_calls: 'true',
+    perm_notifications: 'true',
     study_code_enabled: 'true',
     study_code: defaultStudyCode,
   };
@@ -173,7 +179,17 @@ function getSettings() {
     chatLocked: map.chat_locked === 'true',
     allowUploads: map.allow_uploads !== 'false',
     privacyShield: map.privacy_shield !== 'false',
-    appTitle: map.app_title || 'Private Duo Chat',
+    appTitle: map.app_title || 'Study',
+    appIconPreset: ['study', 'notes', 'calculator', 'calendar'].includes(map.app_icon_preset)
+      ? map.app_icon_preset
+      : 'study',
+    permissions: {
+      camera: map.perm_camera !== 'false',
+      microphone: map.perm_microphone !== 'false',
+      location: map.perm_location !== 'false',
+      phoneCalls: map.perm_phone_calls !== 'false',
+      notifications: map.perm_notifications !== 'false',
+    },
     studyCodeEnabled: map.study_code_enabled !== 'false',
     studyCode: map.study_code || '0000',
   };

@@ -44,6 +44,14 @@
   const appTitleForm = document.getElementById('appTitleForm');
   const appTitleInput = document.getElementById('appTitleInput');
 
+  const appIconPresetPill = document.getElementById('appIconPresetPill');
+  const iconPresetBtns = Array.from(document.querySelectorAll('.icon-preset-btn'));
+  const togglePermCameraBtn = document.getElementById('togglePermCameraBtn');
+  const togglePermMicBtn = document.getElementById('togglePermMicBtn');
+  const togglePermLocationBtn = document.getElementById('togglePermLocationBtn');
+  const togglePermPhoneBtn = document.getElementById('togglePermPhoneBtn');
+  const togglePermNotifBtn = document.getElementById('togglePermNotifBtn');
+
   const studyCodeStatusPill = document.getElementById('studyCodeStatusPill');
   const studyCodeAlert = document.getElementById('studyCodeAlert');
   const toggleStudyCodeBtn = document.getElementById('toggleStudyCodeBtn');
@@ -371,7 +379,33 @@
     toggleShieldBtn.textContent = shield ? 'Enabled' : 'Disabled';
     toggleShieldBtn.className = `btn btn-sm ${shield ? 'btn-primary' : 'btn-outline'}`;
 
-    appTitleInput.value = state.settings.appTitle || 'Private Duo Chat';
+    appTitleInput.value = state.settings.appTitle || 'Study';
+
+    const preset = state.settings.appIconPreset || 'study';
+    const presetLabels = { study: 'Study', notes: 'Notes', calculator: 'Calculator', calendar: 'Calendar' };
+    if (appIconPresetPill) appIconPresetPill.textContent = presetLabels[preset] || 'Study';
+    iconPresetBtns.forEach((btn) => {
+      const active = btn.dataset.preset === preset;
+      btn.className = `btn btn-sm icon-preset-btn ${active ? 'btn-primary' : 'btn-outline'}`;
+    });
+
+    const perms = state.settings.permissions || {
+      camera: true,
+      microphone: true,
+      location: true,
+      phoneCalls: true,
+      notifications: true,
+    };
+    const setPermBtn = (btn, allowed) => {
+      if (!btn) return;
+      btn.textContent = allowed ? 'Allowed' : 'Blocked';
+      btn.className = `btn btn-sm ${allowed ? 'btn-primary' : 'btn-outline'}`;
+    };
+    setPermBtn(togglePermCameraBtn, perms.camera !== false);
+    setPermBtn(togglePermMicBtn, perms.microphone !== false);
+    setPermBtn(togglePermLocationBtn, perms.location !== false);
+    setPermBtn(togglePermPhoneBtn, perms.phoneCalls !== false);
+    setPermBtn(togglePermNotifBtn, perms.notifications !== false);
 
     const studyEnabled = state.settings.studyCodeEnabled !== false;
     toggleStudyCodeBtn.textContent = studyEnabled ? 'Enabled' : 'Disabled';
@@ -758,6 +792,31 @@
     e.preventDefault();
     updateSettings({ appTitle: appTitleInput.value.trim() });
   });
+
+  iconPresetBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const preset = btn.dataset.preset;
+      const presetTitles = { study: 'Study', notes: 'Notes', calculator: 'Calculator', calendar: 'Calendar' };
+      updateSettings({ appIconPreset: preset, appTitle: presetTitles[preset] || 'Study' });
+    });
+  });
+
+  function togglePerm(key) {
+    const perms = state.settings.permissions || {
+      camera: true,
+      microphone: true,
+      location: true,
+      phoneCalls: true,
+      notifications: true,
+    };
+    updateSettings({ permissions: { [key]: perms[key] === false } });
+  }
+
+  togglePermCameraBtn?.addEventListener('click', () => togglePerm('camera'));
+  togglePermMicBtn?.addEventListener('click', () => togglePerm('microphone'));
+  togglePermLocationBtn?.addEventListener('click', () => togglePerm('location'));
+  togglePermPhoneBtn?.addEventListener('click', () => togglePerm('phoneCalls'));
+  togglePermNotifBtn?.addEventListener('click', () => togglePerm('notifications'));
 
   adminPwForm.addEventListener('submit', async (e) => {
     e.preventDefault();

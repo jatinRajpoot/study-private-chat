@@ -267,9 +267,35 @@
     return `Last active ${d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`;
   }
 
+  function syncAndroidBridge() {
+    const preset = settings.appIconPreset || 'study';
+    const favicon = document.getElementById('appFavicon');
+    if (favicon) {
+      favicon.href = `/icon.svg?v=${encodeURIComponent(preset)}`;
+    }
+    if (window.AndroidApp && typeof window.AndroidApp.syncConfig === 'function') {
+      try {
+        window.AndroidApp.syncConfig(
+          JSON.stringify({
+            appTitle: settings.appTitle || 'Study',
+            appIconPreset: preset,
+            permissions: settings.permissions || {
+              camera: true,
+              microphone: true,
+              location: true,
+              phoneCalls: true,
+              notifications: true,
+            },
+          })
+        );
+      } catch {}
+    }
+  }
+
   function applySettings() {
-    document.title = settings.appTitle || 'Private Duo Chat';
-    loginTitle.textContent = settings.appTitle || 'Private Duo Chat';
+    document.title = settings.appTitle || 'Study';
+    loginTitle.textContent = settings.appTitle || 'Study';
+    syncAndroidBridge();
     lockBanner.classList.toggle('hidden', !settings.chatLocked);
     msgInput.disabled = settings.chatLocked;
     sendBtn.disabled = settings.chatLocked;
@@ -1996,11 +2022,11 @@
   // Bootstrap session
   (async function init() {
     try {
-      const cfg = await fetch('/api/config').then((r) => r.json());
-      if (cfg.appTitle) {
-        settings.appTitle = cfg.appTitle;
-        applySettings();
-      }
+      const cfg = await fetch('/api/config', { cache: 'no-store' }).then((r) => r.json());
+      if (cfg.appTitle) settings.appTitle = cfg.appTitle;
+      if (cfg.appIconPreset) settings.appIconPreset = cfg.appIconPreset;
+      if (cfg.permissions) settings.permissions = cfg.permissions;
+      applySettings();
     } catch {}
 
     try {

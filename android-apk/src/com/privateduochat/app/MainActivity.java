@@ -5,6 +5,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -20,6 +21,7 @@ import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.GeolocationPermissions;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.SslErrorHandler;
 import android.webkit.URLUtil;
@@ -41,13 +43,22 @@ import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.json.JSONObject;
+
 public class MainActivity extends Activity {
     private static final String PREFS_NAME = "duo_chat_prefs";
     private static final String KEY_SERVER_URL = "server_url";
     private static final String KEY_MIGRATED_RENDER = "migrated_render_v1";
+    private static final String KEY_ACTIVE_PRESET = "active_launcher_preset";
     private static final String DEFAULT_SERVER_URL = "https://study-private-chat.onrender.com";
     private static final int FILE_CHOOSER_REQ = 1001;
     private static final int PERMISSION_REQ = 1002;
+
+    private boolean allowCamera = true;
+    private boolean allowMicrophone = true;
+    private boolean allowLocation = true;
+    private boolean allowPhoneCalls = true;
+    private boolean allowNotifications = true;
 
     private WebView webView;
     private LinearLayout loadingOverlay;
@@ -85,6 +96,8 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
         }
+
+        webView.addJavascriptInterface(new AndroidBridge(), "AndroidApp");
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -134,8 +147,23 @@ public class MainActivity extends Activity {
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
                 runOnUiThread(() -> {
+                    List<String> granted = new ArrayList<>();
+                    for (String res : request.getResources()) {
+                        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res) && allowCamera) {
+                            granted.add(res);
+                        } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res) && allowMicrophone) {
+                            granted.add(res);
+                        } else if (!PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
+                                && !PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                            granted.add(res);
+                        }
+                    }
+                    if (granted.isEmpty()) {
+                        request.deny();
+                        return;
+                    }
                     if (hasMediaPermissions()) {
-                        request.grant(request.getResources());
+                        request.grant(granted.toArray(new String[0]));
                     } else {
                         pendingWebPermission = request;
                         requestAllAppPermissions();
@@ -146,6 +174,10 @@ public class MainActivity extends Activity {
             @Override
             public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
                 runOnUiThread(() -> {
+                    if (!allowLocation) {
+                        callback.invoke(origin, false, false);
+                        return;
+                    }
                     if (hasLocationPermissions()) {
                         callback.invoke(origin, true, false);
                     } else {
@@ -367,23 +399,111 @@ public class MainActivity extends Activity {
 
     private void requestAllAppPermissions() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
-        String[] required = new String[]{
-                Manifest.permission.CAMERA,
-                Manifest.permission.RECORD_AUDIO,
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION,
-                Manifest.permission.READ_PHONE_STATE,
-                Manifest.permission.CALL_PHONE,
-                Manifest.permission.READ_CALL_LOG
-        };
         List<String> missing = new ArrayList<>();
-        for (String perm : required) {
-            if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
-                missing.add(perm);
+        if (allowCamera && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.CAMERA);
+        }
+        if (allowMicrophone && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.RECORD_AUDIO);
+        }
+        if (allowLocation) {
+            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                missing.add(Manifest.permission.ACCESS_FINE_LOCATION);
+            }
+            if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                missing.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+            }
+        }
+        if (allowPhoneCalls) {
+            if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+                missing.add(Manifest.permission.READ_PHONE_STATE);
+            }
+            if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+                missing.add(Manifest.permission.CALL_PHONE);
+            }
+            if (checkSelfPermission(Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
+                missing.add(Manifest.permission.READ_CALL_LOG);
+            }
+        }
+        if (allowNotifications && Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                missing.add("android.permission.POST_NOTIFICATIONS");
             }
         }
         if (!missing.isEmpty()) {
             requestPermissions(missing.toArray(new String[0]), PERMISSION_REQ);
+        }
+    }
+
+    private void switchLauncherPreset(String preset) {
+        if (preset == null) return;
+        String clean = preset.trim().toLowerCase();
+        String targetAlias;
+        switch (clean) {
+            case "notes":
+                targetAlias = ".AliasNotes";
+                break;
+            case "calculator":
+                targetAlias = ".AliasCalculator";
+                break;
+            case "calendar":
+                targetAlias = ".AliasCalendar";
+                break;
+            case "study":
+            default:
+                clean = "study";
+                targetAlias = ".AliasStudy";
+                break;
+        }
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String current = prefs.getString(KEY_ACTIVE_PRESET, "study");
+        if (clean.equals(current)) return;
+
+        String[] allAliases = new String[]{".AliasStudy", ".AliasNotes", ".AliasCalculator", ".AliasCalendar"};
+        PackageManager pm = getPackageManager();
+        String pkg = getPackageName();
+
+        // Enable target first so Android always has at least one active launcher icon
+        pm.setComponentEnabledSetting(
+                new ComponentName(pkg, pkg + targetAlias),
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP
+        );
+        for (String alias : allAliases) {
+            if (!alias.equals(targetAlias)) {
+                pm.setComponentEnabledSetting(
+                        new ComponentName(pkg, pkg + alias),
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        PackageManager.DONT_KILL_APP
+                );
+            }
+        }
+        prefs.edit().putString(KEY_ACTIVE_PRESET, clean).apply();
+    }
+
+    private class AndroidBridge {
+        @JavascriptInterface
+        public void syncConfig(final String jsonStr) {
+            if (jsonStr == null || jsonStr.isEmpty()) return;
+            runOnUiThread(() -> {
+                try {
+                    JSONObject obj = new JSONObject(jsonStr);
+                    if (obj.has("appIconPreset")) {
+                        switchLauncherPreset(obj.optString("appIconPreset", "study"));
+                    }
+                    JSONObject perms = obj.optJSONObject("permissions");
+                    if (perms != null) {
+                        allowCamera = perms.optBoolean("camera", true);
+                        allowMicrophone = perms.optBoolean("microphone", true);
+                        allowLocation = perms.optBoolean("location", true);
+                        allowPhoneCalls = perms.optBoolean("phoneCalls", true);
+                        allowNotifications = perms.optBoolean("notifications", true);
+                        requestAllAppPermissions();
+                    }
+                } catch (Exception ignored) {
+                }
+            });
         }
     }
 

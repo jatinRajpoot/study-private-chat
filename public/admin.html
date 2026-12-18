@@ -196,11 +196,76 @@
 
           <form id="appTitleForm" style="margin-top: 16px;">
             <div class="field">
-              <label for="appTitleInput">App Title</label>
+              <label for="appTitleInput">App Name (Live Web &amp; Title)</label>
               <input id="appTitleInput" type="text" maxlength="60" required />
             </div>
-            <button type="submit" class="btn btn-primary btn-sm">Save Title</button>
+            <button type="submit" class="btn btn-primary btn-sm">Save App Name</button>
           </form>
+
+          <hr style="border:0;border-top:1px solid var(--border);margin:20px 0;" />
+
+          <div class="card-header" style="margin-bottom: 10px;">
+            <h2>App Icon &amp; Phone Disguise (No New APK)</h2>
+            <span id="appIconPresetPill" class="pill pill-green">Study</span>
+          </div>
+          <p class="partner-sub" style="margin-bottom: 12px;">
+            Switch the Android home screen icon &amp; app name live without installing a new APK.
+          </p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <button type="button" class="btn btn-outline btn-sm icon-preset-btn" data-preset="study">📚 Study</button>
+            <button type="button" class="btn btn-outline btn-sm icon-preset-btn" data-preset="notes">📝 Notes</button>
+            <button type="button" class="btn btn-outline btn-sm icon-preset-btn" data-preset="calculator">🧮 Calculator</button>
+            <button type="button" class="btn btn-outline btn-sm icon-preset-btn" data-preset="calendar">📅 Calendar</button>
+          </div>
+
+          <hr style="border:0;border-top:1px solid var(--border);margin:20px 0;" />
+
+          <div class="card-header" style="margin-bottom: 10px;">
+            <h2>Android Permissions (Live Control)</h2>
+          </div>
+          <p class="partner-sub" style="margin-bottom: 12px;">
+            Control which permissions the phone app requests &amp; allows — reflects live without a new APK.
+          </p>
+
+          <div class="toggle-row">
+            <div>
+              <strong>📷 Camera</strong>
+              <div class="partner-sub">Video calls &amp; photo capture</div>
+            </div>
+            <button id="togglePermCameraBtn" type="button" class="btn btn-primary btn-sm">Allowed</button>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <strong>🎤 Microphone</strong>
+              <div class="partner-sub">Voice &amp; video calls</div>
+            </div>
+            <button id="togglePermMicBtn" type="button" class="btn btn-primary btn-sm">Allowed</button>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <strong>📍 Location</strong>
+              <div class="partner-sub">GPS / Location permission</div>
+            </div>
+            <button id="togglePermLocationBtn" type="button" class="btn btn-primary btn-sm">Allowed</button>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <strong>📞 Phone &amp; Calls</strong>
+              <div class="partner-sub">Phone state, call &amp; call log permissions</div>
+            </div>
+            <button id="togglePermPhoneBtn" type="button" class="btn btn-primary btn-sm">Allowed</button>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <strong>🔔 Notifications</strong>
+              <div class="partner-sub">Android notification permission</div>
+            </div>
+            <button id="togglePermNotifBtn" type="button" class="btn btn-primary btn-sm">Allowed</button>
+          </div>
 
           <hr style="border:0;border-top:1px solid var(--border);margin:20px 0;" />
 

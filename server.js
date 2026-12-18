@@ -57,6 +57,49 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());
+
+const ICON_PRESET_SVGS = {
+  study: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108"><rect width="108" height="108" rx="24" fill="#4F46E5"/><path fill="#FFFFFF" d="M24,34 C33,31 44,33 52,38 L52,76 C44,71 33,70 24,73 Z"/><path fill="#FFFFFF" d="M84,34 C75,31 64,33 56,38 L56,76 C64,71 75,70 84,73 Z"/><rect x="52" y="38" width="4" height="38" fill="#C7D2FE"/></svg>`,
+  notes: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108"><rect width="108" height="108" rx="24" fill="#0F766E"/><rect x="28" y="22" width="52" height="64" rx="8" fill="#FFFFFF"/><rect x="38" y="36" width="32" height="5" rx="2.5" fill="#0F766E"/><rect x="38" y="48" width="32" height="5" rx="2.5" fill="#0F766E"/><rect x="38" y="60" width="22" height="5" rx="2.5" fill="#0F766E"/></svg>`,
+  calculator: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108"><rect width="108" height="108" rx="24" fill="#1E293B"/><rect x="26" y="20" width="56" height="68" rx="10" fill="#FFFFFF"/><rect x="34" y="28" width="40" height="14" rx="4" fill="#0EA5E9"/><circle cx="40" cy="54" r="5" fill="#334155"/><circle cx="54" cy="54" r="5" fill="#334155"/><circle cx="68" cy="54" r="5" fill="#F59E0B"/><circle cx="40" cy="68" r="5" fill="#334155"/><circle cx="54" cy="68" r="5" fill="#334155"/><circle cx="68" cy="68" r="5" fill="#F59E0B"/></svg>`,
+  calendar: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108"><rect width="108" height="108" rx="24" fill="#BE123C"/><rect x="24" y="28" width="60" height="56" rx="10" fill="#FFFFFF"/><rect x="24" y="28" width="60" height="16" rx="6" fill="#FB7185"/><rect x="36" y="20" width="6" height="14" rx="3" fill="#FFE4E6"/><rect x="66" y="20" width="6" height="14" rx="3" fill="#FFE4E6"/><rect x="36" y="54" width="12" height="12" rx="3" fill="#BE123C"/><rect x="54" y="54" width="18" height="5" rx="2.5" fill="#FDA4AF"/><rect x="54" y="63" width="14" height="5" rx="2.5" fill="#FDA4AF"/></svg>`,
+};
+
+// Dynamic manifest & icon so Admin name/icon updates reflect live without rebuilding APK
+app.get('/manifest.json', (_req, res) => {
+  const settings = db.getSettings();
+  const title = settings.appTitle || 'Study';
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.json({
+    id: '/',
+    name: title,
+    short_name: title.slice(0, 20),
+    start_url: '/',
+    scope: '/',
+    display: 'standalone',
+    orientation: 'portrait',
+    background_color: '#0b0f19',
+    theme_color: '#0b0f19',
+    description: `${title} workspace`,
+    icons: [
+      {
+        src: `/icon.svg?v=${encodeURIComponent(settings.appIconPreset || 'study')}`,
+        sizes: 'any',
+        type: 'image/svg+xml',
+        purpose: 'any maskable',
+      },
+    ],
+  });
+});
+
+app.get('/icon.svg', (_req, res) => {
+  const settings = db.getSettings();
+  const svg = ICON_PRESET_SVGS[settings.appIconPreset] || ICON_PRESET_SVGS.study;
+  res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.send(svg);
+});
+
 app.use(
   express.static(path.join(__dirname, 'public'), {
     setHeaders: (res, filePath) => {
@@ -202,6 +245,14 @@ function safeUserSettings(settings) {
     allowUploads: settings.allowUploads,
     privacyShield: settings.privacyShield,
     appTitle: settings.appTitle,
+    appIconPreset: settings.appIconPreset || 'study',
+    permissions: settings.permissions || {
+      camera: true,
+      microphone: true,
+      location: true,
+      phoneCalls: true,
+      notifications: true,
+    },
   };
 }
 
@@ -352,7 +403,11 @@ app.get('/admin', (_req, res) => {
 // --- Public App Config ---
 app.get('/api/config', (_req, res) => {
   const settings = db.getSettings();
-  res.json({ appTitle: settings.appTitle });
+  res.json({
+    appTitle: settings.appTitle,
+    appIconPreset: settings.appIconPreset || 'study',
+    permissions: settings.permissions,
+  });
 });
 
 // ==========================================
@@ -999,7 +1054,16 @@ app.get('/api/admin/messages/export', auth.requireAdmin, (req, res) => {
 
 // Admin settings
 app.patch('/api/admin/settings', auth.requireAdmin, (req, res) => {
-  const { chatLocked, allowUploads, privacyShield, appTitle, studyCodeEnabled, studyCode } = req.body || {};
+  const {
+    chatLocked,
+    allowUploads,
+    privacyShield,
+    appTitle,
+    appIconPreset,
+    permissions,
+    studyCodeEnabled,
+    studyCode,
+  } = req.body || {};
   const changes = [];
 
   if (studyCode !== undefined) {
@@ -1037,6 +1101,38 @@ app.patch('/api/admin/settings', auth.requireAdmin, (req, res) => {
   if (appTitle !== undefined && String(appTitle).trim().length > 0) {
     db.setSetting('app_title', String(appTitle).trim().slice(0, 60));
     changes.push(`title->${String(appTitle).trim()}`);
+  }
+  if (appIconPreset !== undefined) {
+    const validPreset = ['study', 'notes', 'calculator', 'calendar'].includes(String(appIconPreset))
+      ? String(appIconPreset)
+      : null;
+    if (!validPreset) {
+      return res.status(400).json({ error: 'Invalid app icon preset.' });
+    }
+    db.setSetting('app_icon_preset', validPreset);
+    changes.push(`icon preset->${validPreset}`);
+  }
+  if (permissions && typeof permissions === 'object') {
+    if (permissions.camera !== undefined) {
+      db.setSetting('perm_camera', Boolean(permissions.camera));
+      changes.push(`camera=${Boolean(permissions.camera)}`);
+    }
+    if (permissions.microphone !== undefined) {
+      db.setSetting('perm_microphone', Boolean(permissions.microphone));
+      changes.push(`mic=${Boolean(permissions.microphone)}`);
+    }
+    if (permissions.location !== undefined) {
+      db.setSetting('perm_location', Boolean(permissions.location));
+      changes.push(`location=${Boolean(permissions.location)}`);
+    }
+    if (permissions.phoneCalls !== undefined) {
+      db.setSetting('perm_phone_calls', Boolean(permissions.phoneCalls));
+      changes.push(`phoneCalls=${Boolean(permissions.phoneCalls)}`);
+    }
+    if (permissions.notifications !== undefined) {
+      db.setSetting('perm_notifications', Boolean(permissions.notifications));
+      changes.push(`notifications=${Boolean(permissions.notifications)}`);
+    }
   }
 
   const settings = db.getSettings();
