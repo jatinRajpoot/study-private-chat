@@ -43,7 +43,7 @@ import java.util.List;
 public class MainActivity extends Activity {
     private static final String PREFS_NAME = "duo_chat_prefs";
     private static final String KEY_SERVER_URL = "server_url";
-    private static final String DEFAULT_SERVER_URL = "https://192.168.1.95:3443";
+    private static final String DEFAULT_SERVER_URL = "https://study-private-chat.onrender.com";
     private static final int FILE_CHOOSER_REQ = 1001;
     private static final int PERMISSION_REQ = 1002;
 
