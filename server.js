@@ -18,6 +18,7 @@ const studyAi = require('./src/studyAi');
 
 const PORT = Number(process.env.PORT) || 3000;
 const HTTPS_PORT = Number(process.env.HTTPS_PORT) || 3443;
+console.log(`Booting Study & Private Chat server (Node ${process.version}, PORT ${PORT})...`);
 const PFX_PATH = path.join(__dirname, 'data', 'server.pfx');
 const UPLOADS_DIR = path.join(__dirname, 'uploads');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
