@@ -109,7 +109,6 @@
 
   window.addEventListener('appinstalled', () => {
     deferredInstallPrompt = null;
-    if (installBtn) installBtn.classList.add('hidden');
   });
 
   window.AppUpdater = {
