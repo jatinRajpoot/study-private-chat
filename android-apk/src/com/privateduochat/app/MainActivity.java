@@ -34,6 +34,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -43,11 +44,13 @@ import java.util.List;
 public class MainActivity extends Activity {
     private static final String PREFS_NAME = "duo_chat_prefs";
     private static final String KEY_SERVER_URL = "server_url";
+    private static final String KEY_MIGRATED_RENDER = "migrated_render_v1";
     private static final String DEFAULT_SERVER_URL = "https://study-private-chat.onrender.com";
     private static final int FILE_CHOOSER_REQ = 1001;
     private static final int PERMISSION_REQ = 1002;
 
     private WebView webView;
+    private LinearLayout loadingOverlay;
     private LinearLayout errorOverlay;
     private TextView errorUrlText;
     private ValueCallback<Uri[]> filePathCallback;
@@ -73,7 +76,9 @@ public class MainActivity extends Activity {
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setAllowFileAccess(true);
         settings.setAllowContentAccess(true);
-        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
 
         CookieManager.getInstance().setAcceptCookie(true);
@@ -83,8 +88,16 @@ public class MainActivity extends Activity {
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return false;
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                if (loadingOverlay != null) {
+                    loadingOverlay.setVisibility(View.GONE);
+                }
                 if (errorOverlay != null) {
                     errorOverlay.setVisibility(View.GONE);
                 }
@@ -110,6 +123,14 @@ public class MainActivity extends Activity {
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                super.onProgressChanged(view, newProgress);
+                if (newProgress >= 85 && loadingOverlay != null) {
+                    loadingOverlay.setVisibility(View.GONE);
+                }
+            }
+
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
                 runOnUiThread(() -> {
@@ -194,6 +215,29 @@ public class MainActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT
         ));
 
+        // Loading overlay while connecting / waking Render server
+        loadingOverlay = new LinearLayout(this);
+        loadingOverlay.setOrientation(LinearLayout.VERTICAL);
+        loadingOverlay.setGravity(Gravity.CENTER);
+        loadingOverlay.setBackgroundColor(Color.parseColor("#0b0f19"));
+        loadingOverlay.setPadding(64, 64, 64, 64);
+
+        ProgressBar spinner = new ProgressBar(this);
+        loadingOverlay.addView(spinner);
+
+        TextView loadingText = new TextView(this);
+        loadingText.setText("Loading Study...");
+        loadingText.setTextColor(Color.parseColor("#e2e8f0"));
+        loadingText.setTextSize(16f);
+        loadingText.setGravity(Gravity.CENTER);
+        loadingText.setPadding(0, 24, 0, 0);
+        loadingOverlay.addView(loadingText);
+
+        root.addView(loadingOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+
         // Offline / Server URL configuration overlay (shown only if server cannot be reached)
         errorOverlay = new LinearLayout(this);
         errorOverlay.setOrientation(LinearLayout.VERTICAL);
@@ -253,25 +297,37 @@ public class MainActivity extends Activity {
 
     private String getServerUrl() {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        if (!prefs.getBoolean(KEY_MIGRATED_RENDER, false)) {
+            prefs.edit()
+                    .putString(KEY_SERVER_URL, DEFAULT_SERVER_URL)
+                    .putBoolean(KEY_MIGRATED_RENDER, true)
+                    .apply();
+            return DEFAULT_SERVER_URL;
+        }
         return prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL);
     }
 
     private void saveServerUrl(String url) {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        prefs.edit().putString(KEY_SERVER_URL, url).apply();
+        prefs.edit().putString(KEY_SERVER_URL, url).putBoolean(KEY_MIGRATED_RENDER, true).apply();
     }
 
     private void loadCurrentServer() {
         if (errorOverlay != null) {
             errorOverlay.setVisibility(View.GONE);
         }
-        webView.clearCache(false);
+        if (loadingOverlay != null) {
+            loadingOverlay.setVisibility(View.VISIBLE);
+        }
         webView.loadUrl(getServerUrl());
     }
 
     private void showErrorOverlay() {
         runOnUiThread(() -> {
-            errorUrlText.setText("Server: " + getServerUrl() + "\nMake sure your server is running and phone is on the same Wi-Fi (or set your live hosted URL).");
+            if (loadingOverlay != null) {
+                loadingOverlay.setVisibility(View.GONE);
+            }
+            errorUrlText.setText("Server: " + getServerUrl() + "\nCheck your internet connection and tap Retry.");
             errorOverlay.setVisibility(View.VISIBLE);
         });
     }

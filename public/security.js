@@ -144,9 +144,13 @@
     }
   });
 
-  // Detect docked DevTools via window outer/inner size delta
+  // Detect docked DevTools via window outer/inner size delta (desktop only; skip mobile keyboards/WebViews)
+  const isMobileDevice =
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '') ||
+    (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+
   setInterval(() => {
-    if (!shieldEnabled || !chatActive) return;
+    if (isMobileDevice || !shieldEnabled || !chatActive) return;
     const widthDiff = window.outerWidth - window.innerWidth;
     const heightDiff = window.outerHeight - window.innerHeight;
     if (widthDiff > 180 || heightDiff > 180) {
