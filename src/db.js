@@ -1,0 +1,716 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const bcrypt = require('bcryptjs');
+
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
+const DB_PATH = path.join(DATA_DIR, 'chat.db');
+const MAX_USERS = 100;
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+const db = new DatabaseSync(DB_PATH);
+db.exec('PRAGMA foreign_keys = ON;');
+db.exec('PRAGMA journal_mode = WAL;');
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS admins (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    token_version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    display_name TEXT NOT NULL,
+    access_code TEXT UNIQUE,
+    password_hash TEXT NOT NULL DEFAULT '',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    token_version INTEGER NOT NULL DEFAULT 1,
+    last_seen_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender_id INTEGER NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    attachment_url TEXT,
+    attachment_name TEXT,
+    attachment_type TEXT,
+    reply_to_id INTEGER,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    read_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_type TEXT NOT NULL,
+    actor_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    details TEXT DEFAULT '',
+    ip_address TEXT DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS study_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    subject TEXT NOT NULL DEFAULT 'General',
+    priority TEXT NOT NULL DEFAULT 'medium',
+    is_done INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS study_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    subject TEXT NOT NULL DEFAULT 'General',
+    content TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
+  CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+`);
+
+// Migrate existing tables if newer columns are missing
+function ensureMigrations() {
+  const userCols = db.prepare('PRAGMA table_info(users)').all();
+  if (!userCols.some((c) => c.name === 'access_code')) {
+    db.exec('ALTER TABLE users ADD COLUMN access_code TEXT');
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_access_code ON users(access_code)');
+  }
+
+  const msgCols = db.prepare('PRAGMA table_info(messages)').all();
+  if (!msgCols.some((c) => c.name === 'deleted_for_everyone')) {
+    db.exec('ALTER TABLE messages ADD COLUMN deleted_for_everyone INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!msgCols.some((c) => c.name === 'deleted_for_everyone_at')) {
+    db.exec('ALTER TABLE messages ADD COLUMN deleted_for_everyone_at TEXT');
+  }
+  if (!msgCols.some((c) => c.name === 'deleted_for_users')) {
+    db.exec("ALTER TABLE messages ADD COLUMN deleted_for_users TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!msgCols.some((c) => c.name === 'recipient_id')) {
+    db.exec('ALTER TABLE messages ADD COLUMN recipient_id INTEGER');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_messages_recipient_id ON messages(recipient_id)');
+  }
+}
+
+ensureMigrations();
+
+function initDefaults() {
+  let defaultStudyCode = '0000';
+  if (getUserByAccessCode(defaultStudyCode)) {
+    defaultStudyCode = generateUniqueCode();
+  }
+
+  const defaultSettings = {
+    chat_locked: 'false',
+    allow_uploads: 'true',
+    privacy_shield: 'true',
+    app_title: 'Private Duo Chat',
+    study_code_enabled: 'true',
+    study_code: defaultStudyCode,
+  };
+
+  const insertSetting = db.prepare(
+    'INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)'
+  );
+  for (const [k, v] of Object.entries(defaultSettings)) {
+    insertSetting.run(k, v);
+  }
+
+  const adminCount = db.prepare('SELECT COUNT(*) AS count FROM admins').get().count;
+  if (adminCount === 0) {
+    const defaultUsername = (process.env.DEFAULT_ADMIN_USERNAME || 'admin').trim();
+    const defaultPassword = process.env.DEFAULT_ADMIN_PASSWORD || 'admin123';
+    const hash = bcrypt.hashSync(defaultPassword, 10);
+    db.prepare(
+      'INSERT INTO admins (username, password_hash) VALUES (?, ?)'
+    ).run(defaultUsername, hash);
+  }
+}
+
+initDefaults();
+
+function isValidCode(code) {
+  return /^\d{4}$/.test(String(code || ''));
+}
+
+function generateUniqueCode() {
+  const studyCodeRow = db.prepare("SELECT value FROM settings WHERE key = 'study_code'").get();
+  const studyCode = studyCodeRow ? String(studyCodeRow.value).trim() : '';
+  for (let i = 0; i < 100; i++) {
+    const code = String(Math.floor(1000 + Math.random() * 9000));
+    if (code !== studyCode && !getUserByAccessCode(code)) return code;
+  }
+  throw new Error('Could not generate a unique 4-digit code.');
+}
+
+// --- Settings ---
+function getSettings() {
+  const rows = db.prepare('SELECT key, value FROM settings').all();
+  const map = {};
+  for (const row of rows) {
+    map[row.key] = row.value;
+  }
+  return {
+    chatLocked: map.chat_locked === 'true',
+    allowUploads: map.allow_uploads !== 'false',
+    privacyShield: map.privacy_shield !== 'false',
+    appTitle: map.app_title || 'Private Duo Chat',
+    studyCodeEnabled: map.study_code_enabled !== 'false',
+    studyCode: map.study_code || '0000',
+  };
+}
+
+function setSetting(key, value) {
+  db.prepare(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  ).run(key, String(value));
+}
+
+// --- Audit Logs ---
+function addAuditLog(actorType, actorName, action, details = '', ipAddress = '') {
+  db.prepare(
+    'INSERT INTO audit_logs (actor_type, actor_name, action, details, ip_address) VALUES (?, ?, ?, ?, ?)'
+  ).run(actorType, actorName, action, details, ipAddress);
+}
+
+function getAuditLogs(limit = 100) {
+  return db
+    .prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?')
+    .all(limit);
+}
+
+// --- Admin ---
+function getAdminByUsername(username) {
+  return db.prepare('SELECT * FROM admins WHERE username = ?').get(username);
+}
+
+function getAdminById(id) {
+  return db.prepare('SELECT * FROM admins WHERE id = ?').get(id);
+}
+
+function updateAdminPassword(adminId, newPassword) {
+  const hash = bcrypt.hashSync(newPassword, 10);
+  db.prepare(
+    "UPDATE admins SET password_hash = ?, token_version = token_version + 1, updated_at = datetime('now') WHERE id = ?"
+  ).run(hash, adminId);
+  return getAdminById(adminId);
+}
+
+// --- Users (Strictly max 2, 4-digit access code) ---
+function getUsers() {
+  return db
+    .prepare(
+      'SELECT id, user_id, display_name, access_code, is_active, token_version, last_seen_at, created_at, updated_at FROM users ORDER BY id ASC'
+    )
+    .all();
+}
+
+function getUserById(id) {
+  return db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+}
+
+function getUserByAccessCode(code) {
+  return db.prepare('SELECT * FROM users WHERE access_code = ?').get(String(code || '').trim());
+}
+
+function createUser({ displayName, accessCode }) {
+  const count = db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
+  if (count >= MAX_USERS) {
+    const err = new Error(`Maximum limit reached: only ${MAX_USERS} users are allowed.`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const code = accessCode ? String(accessCode).trim() : generateUniqueCode();
+  if (!isValidCode(code)) {
+    const err = new Error('Access code must be exactly 4 digits (0-9).');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const existing = getUserByAccessCode(code);
+  if (existing) {
+    const err = new Error('This 4-digit code is already assigned to another user.');
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const currentSettings = getSettings();
+  if (currentSettings.studyCode && code === currentSettings.studyCode) {
+    const err = new Error('This 4-digit code is reserved for Study Work mode. Choose a different code.');
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const cleanName = String(displayName || '').trim() || `User ${count + 1}`;
+  const slugBase = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '') || 'user';
+  const internalUserId = `${slugBase}_${code}`;
+
+  const result = db
+    .prepare(
+      'INSERT INTO users (user_id, display_name, access_code, password_hash) VALUES (?, ?, ?, ?)'
+    )
+    .run(internalUserId, cleanName, code, '');
+
+  return getUserById(result.lastInsertRowid);
+}
+
+function createUserPair(user1, user2) {
+  const count = db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
+  if (count !== 0) {
+    const err = new Error('Pair creation is only available when no users exist yet.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const code1 = user1.accessCode ? String(user1.accessCode).trim() : generateUniqueCode();
+  let code2 = user2.accessCode ? String(user2.accessCode).trim() : generateUniqueCode();
+  while (!user2.accessCode && code2 === code1) {
+    code2 = generateUniqueCode();
+  }
+
+  if (!isValidCode(code1) || !isValidCode(code2)) {
+    const err = new Error('Both access codes must be exactly 4 digits (0-9).');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (code1 === code2) {
+    const err = new Error('Person 1 and Person 2 must have different 4-digit codes.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const currentSettings = getSettings();
+  if (currentSettings.studyCode && (code1 === currentSettings.studyCode || code2 === currentSettings.studyCode)) {
+    const err = new Error(`Code ${currentSettings.studyCode} is reserved for Study Work mode. Choose a different code.`);
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const name1 = String(user1.displayName || '').trim() || 'Person 1';
+  const name2 = String(user2.displayName || '').trim() || 'Person 2';
+  const slug1 = (name1.toLowerCase().replace(/[^a-z0-9]+/g, '') || 'user1') + '_' + code1;
+  const slug2 = (name2.toLowerCase().replace(/[^a-z0-9]+/g, '') || 'user2') + '_' + code2;
+
+  db.exec('BEGIN');
+  try {
+    const stmt = db.prepare(
+      'INSERT INTO users (user_id, display_name, access_code, password_hash) VALUES (?, ?, ?, ?)'
+    );
+    const r1 = stmt.run(slug1, name1, code1, '');
+    const r2 = stmt.run(slug2, name2, code2, '');
+    db.exec('COMMIT');
+    return [getUserById(r1.lastInsertRowid), getUserById(r2.lastInsertRowid)];
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+function updateUser(id, { displayName, accessCode, isActive }) {
+  const existing = getUserById(id);
+  if (!existing) {
+    const err = new Error('User not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  let nextCode = existing.access_code;
+  let bumpToken = false;
+
+  if (accessCode !== undefined && String(accessCode).trim() !== '') {
+    const trimmed = String(accessCode).trim();
+    if (!isValidCode(trimmed)) {
+      const err = new Error('Access code must be exactly 4 digits (0-9).');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (trimmed !== existing.access_code) {
+      const conflict = getUserByAccessCode(trimmed);
+      if (conflict && conflict.id !== existing.id) {
+        const err = new Error('This 4-digit code is already assigned to the other user.');
+        err.statusCode = 409;
+        throw err;
+      }
+      const currentSettings = getSettings();
+      if (currentSettings.studyCode && trimmed === currentSettings.studyCode) {
+        const err = new Error('This 4-digit code is reserved for Study Work mode. Choose a different code.');
+        err.statusCode = 409;
+        throw err;
+      }
+      nextCode = trimmed;
+      bumpToken = true;
+    }
+  }
+
+  const nextDisplayName =
+    displayName !== undefined ? String(displayName).trim() : existing.display_name;
+  const nextActive =
+    isActive !== undefined ? (isActive ? 1 : 0) : existing.is_active;
+
+  if (nextActive === 0 && existing.is_active === 1) {
+    bumpToken = true;
+  }
+
+  const nextTokenVersion = bumpToken
+    ? existing.token_version + 1
+    : existing.token_version;
+
+  db.prepare(
+    `UPDATE users
+     SET display_name = ?, access_code = ?, is_active = ?, token_version = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(nextDisplayName, nextCode, nextActive, nextTokenVersion, id);
+
+  return getUserById(id);
+}
+
+function revokeUserSessions(id) {
+  const existing = getUserById(id);
+  if (!existing) {
+    const err = new Error('User not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+  db.prepare(
+    "UPDATE users SET token_version = token_version + 1, updated_at = datetime('now') WHERE id = ?"
+  ).run(id);
+  return getUserById(id);
+}
+
+function deleteUser(id) {
+  const existing = getUserById(id);
+  if (!existing) {
+    const err = new Error('User not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  return existing;
+}
+
+function updateUserLastSeen(id) {
+  db.prepare("UPDATE users SET last_seen_at = datetime('now') WHERE id = ?").run(id);
+}
+
+// --- Messages ---
+function createMessage({
+  senderId,
+  recipientId = null,
+  content = '',
+  attachmentUrl = null,
+  attachmentName = null,
+  attachmentType = null,
+  replyToId = null,
+}) {
+  const result = db
+    .prepare(
+      `INSERT INTO messages (sender_id, recipient_id, content, attachment_url, attachment_name, attachment_type, reply_to_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(senderId, recipientId ?? null, content, attachmentUrl, attachmentName, attachmentType, replyToId);
+
+  return getMessageById(result.lastInsertRowid);
+}
+
+function getMessageById(id) {
+  return db
+    .prepare(
+      `SELECT m.*,
+              u.user_id AS sender_user_id,
+              u.display_name AS sender_name,
+              rec.display_name AS recipient_name,
+              r.content AS reply_content,
+              r.deleted_for_everyone AS reply_deleted_for_everyone,
+              ru.display_name AS reply_sender_name
+       FROM messages m
+       JOIN users u ON u.id = m.sender_id
+       LEFT JOIN users rec ON rec.id = m.recipient_id
+       LEFT JOIN messages r ON r.id = m.reply_to_id
+       LEFT JOIN users ru ON ru.id = r.sender_id
+       WHERE m.id = ?`
+    )
+    .get(id);
+}
+
+function getMessages(limit = 500) {
+  return db
+    .prepare(
+      `SELECT m.*,
+              u.user_id AS sender_user_id,
+              u.display_name AS sender_name,
+              rec.display_name AS recipient_name,
+              r.content AS reply_content,
+              r.deleted_for_everyone AS reply_deleted_for_everyone,
+              ru.display_name AS reply_sender_name
+       FROM messages m
+       JOIN users u ON u.id = m.sender_id
+       LEFT JOIN users rec ON rec.id = m.recipient_id
+       LEFT JOIN messages r ON r.id = m.reply_to_id
+       LEFT JOIN users ru ON ru.id = r.sender_id
+       ORDER BY m.id ASC
+       LIMIT ?`
+    )
+    .all(limit);
+}
+
+function getMessagesForRoom({ userId, peerId = null, limit = 500 }) {
+  if (!peerId) {
+    // Group Chat (recipient_id IS NULL)
+    return db
+      .prepare(
+        `SELECT m.*,
+                u.user_id AS sender_user_id,
+                u.display_name AS sender_name,
+                rec.display_name AS recipient_name,
+                r.content AS reply_content,
+                r.deleted_for_everyone AS reply_deleted_for_everyone,
+                ru.display_name AS reply_sender_name
+         FROM messages m
+         JOIN users u ON u.id = m.sender_id
+         LEFT JOIN users rec ON rec.id = m.recipient_id
+         LEFT JOIN messages r ON r.id = m.reply_to_id
+         LEFT JOIN users ru ON ru.id = r.sender_id
+         WHERE m.recipient_id IS NULL
+         ORDER BY m.id ASC
+         LIMIT ?`
+      )
+      .all(limit);
+  }
+  // 1-on-1 Private Chat between userId and peerId
+  return db
+    .prepare(
+      `SELECT m.*,
+              u.user_id AS sender_user_id,
+              u.display_name AS sender_name,
+              rec.display_name AS recipient_name,
+              r.content AS reply_content,
+              r.deleted_for_everyone AS reply_deleted_for_everyone,
+              ru.display_name AS reply_sender_name
+       FROM messages m
+       JOIN users u ON u.id = m.sender_id
+       LEFT JOIN users rec ON rec.id = m.recipient_id
+       LEFT JOIN messages r ON r.id = m.reply_to_id
+       LEFT JOIN users ru ON ru.id = r.sender_id
+       WHERE (m.sender_id = ? AND m.recipient_id = ?)
+          OR (m.sender_id = ? AND m.recipient_id = ?)
+       ORDER BY m.id ASC
+       LIMIT ?`
+    )
+    .all(userId, peerId, peerId, userId, limit);
+}
+
+function parseDeletedForUsers(raw) {
+  try {
+    const arr = JSON.parse(raw || '[]');
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function deleteMessageForMe(messageId, userId) {
+  const msg = getMessageById(messageId);
+  if (!msg) return null;
+  const list = parseDeletedForUsers(msg.deleted_for_users);
+  if (!list.includes(userId)) {
+    list.push(userId);
+    db.prepare('UPDATE messages SET deleted_for_users = ? WHERE id = ?').run(
+      JSON.stringify(list),
+      messageId
+    );
+  }
+  return getMessageById(messageId);
+}
+
+function deleteMessageForEveryone(messageId, userId) {
+  const msg = getMessageById(messageId);
+  if (!msg) return { error: 'Message not found.', statusCode: 404 };
+  if (msg.sender_id !== userId) {
+    return { error: 'You can only delete your own messages for both.', statusCode: 403 };
+  }
+  db.prepare(
+    "UPDATE messages SET deleted_for_everyone = 1, deleted_for_everyone_at = datetime('now') WHERE id = ?"
+  ).run(messageId);
+  return { message: getMessageById(messageId) };
+}
+
+function isAttachmentDeletedForEveryone(attachmentUrl) {
+  const row = db
+    .prepare('SELECT deleted_for_everyone FROM messages WHERE attachment_url = ? LIMIT 1')
+    .get(attachmentUrl);
+  return Boolean(row && row.deleted_for_everyone);
+}
+
+function markMessagesReadBy(readerUserId, peerId = null) {
+  if (peerId) {
+    const result = db
+      .prepare(
+        `UPDATE messages
+         SET is_read = 1, read_at = datetime('now')
+         WHERE sender_id = ? AND recipient_id = ? AND is_read = 0`
+      )
+      .run(peerId, readerUserId);
+    return result.changes;
+  }
+  const result = db
+    .prepare(
+      `UPDATE messages
+       SET is_read = 1, read_at = datetime('now')
+       WHERE recipient_id IS NULL AND sender_id != ? AND is_read = 0`
+    )
+    .run(readerUserId);
+  return result.changes;
+}
+
+function deleteMessage(id) {
+  const msg = getMessageById(id);
+  if (!msg) return null;
+  db.prepare('DELETE FROM messages WHERE id = ?').run(id);
+  return msg;
+}
+
+function clearAllMessages() {
+  const attachments = db
+    .prepare('SELECT attachment_url FROM messages WHERE attachment_url IS NOT NULL')
+    .all();
+  const result = db.prepare('DELETE FROM messages').run();
+  return { deletedCount: result.changes, attachments };
+}
+
+// --- Study Work (Tasks & Notes) ---
+function getStudyTasks() {
+  return db
+    .prepare('SELECT * FROM study_tasks ORDER BY is_done ASC, id DESC')
+    .all()
+    .map((t) => ({ ...t, is_done: Boolean(t.is_done) }));
+}
+
+function createStudyTask({ title, subject = 'General', priority = 'medium' }) {
+  const cleanTitle = String(title || '').trim().slice(0, 200);
+  const cleanSubject = String(subject || 'General').trim().slice(0, 50) || 'General';
+  const cleanPriority = ['low', 'medium', 'high'].includes(String(priority)) ? String(priority) : 'medium';
+  const result = db
+    .prepare('INSERT INTO study_tasks (title, subject, priority) VALUES (?, ?, ?)')
+    .run(cleanTitle, cleanSubject, cleanPriority);
+  const row = db.prepare('SELECT * FROM study_tasks WHERE id = ?').get(result.lastInsertRowid);
+  return { ...row, is_done: Boolean(row.is_done) };
+}
+
+function updateStudyTask(id, { isDone, title, subject, priority }) {
+  const existing = db.prepare('SELECT * FROM study_tasks WHERE id = ?').get(id);
+  if (!existing) return null;
+  const nextDone = isDone !== undefined ? (isDone ? 1 : 0) : existing.is_done;
+  const nextTitle = title !== undefined ? String(title).trim().slice(0, 200) || existing.title : existing.title;
+  const nextSubject = subject !== undefined ? String(subject).trim().slice(0, 50) || 'General' : existing.subject;
+  const nextPriority = priority !== undefined && ['low', 'medium', 'high'].includes(String(priority))
+    ? String(priority)
+    : existing.priority;
+  db.prepare('UPDATE study_tasks SET title = ?, subject = ?, priority = ?, is_done = ? WHERE id = ?').run(
+    nextTitle,
+    nextSubject,
+    nextPriority,
+    nextDone,
+    id
+  );
+  const row = db.prepare('SELECT * FROM study_tasks WHERE id = ?').get(id);
+  return { ...row, is_done: Boolean(row.is_done) };
+}
+
+function deleteStudyTask(id) {
+  const result = db.prepare('DELETE FROM study_tasks WHERE id = ?').run(id);
+  return result.changes > 0;
+}
+
+function getStudyNotes() {
+  return db.prepare('SELECT * FROM study_notes ORDER BY updated_at DESC, id DESC').all();
+}
+
+function createStudyNote({ title, subject = 'General', content = '' }) {
+  const cleanTitle = String(title || '').trim().slice(0, 150) || 'Untitled Note';
+  const cleanSubject = String(subject || 'General').trim().slice(0, 50) || 'General';
+  const cleanContent = String(content || '').slice(0, 20000);
+  const result = db
+    .prepare('INSERT INTO study_notes (title, subject, content) VALUES (?, ?, ?)')
+    .run(cleanTitle, cleanSubject, cleanContent);
+  return db.prepare('SELECT * FROM study_notes WHERE id = ?').get(result.lastInsertRowid);
+}
+
+function updateStudyNote(id, { title, subject, content }) {
+  const existing = db.prepare('SELECT * FROM study_notes WHERE id = ?').get(id);
+  if (!existing) return null;
+  const nextTitle = title !== undefined ? String(title).trim().slice(0, 150) || existing.title : existing.title;
+  const nextSubject = subject !== undefined ? String(subject).trim().slice(0, 50) || 'General' : existing.subject;
+  const nextContent = content !== undefined ? String(content).slice(0, 20000) : existing.content;
+  db.prepare(
+    "UPDATE study_notes SET title = ?, subject = ?, content = ?, updated_at = datetime('now') WHERE id = ?"
+  ).run(nextTitle, nextSubject, nextContent, id);
+  return db.prepare('SELECT * FROM study_notes WHERE id = ?').get(id);
+}
+
+function deleteStudyNote(id) {
+  const result = db.prepare('DELETE FROM study_notes WHERE id = ?').run(id);
+  return result.changes > 0;
+}
+
+module.exports = {
+  MAX_USERS,
+  db,
+  isValidCode,
+  generateUniqueCode,
+  getSettings,
+  setSetting,
+  addAuditLog,
+  getAuditLogs,
+  getAdminByUsername,
+  getAdminById,
+  updateAdminPassword,
+  getUsers,
+  getUserById,
+  getUserByAccessCode,
+  createUser,
+  createUserPair,
+  updateUser,
+  revokeUserSessions,
+  deleteUser,
+  updateUserLastSeen,
+  createMessage,
+  getMessageById,
+  getMessages,
+  getMessagesForRoom,
+  markMessagesReadBy,
+  parseDeletedForUsers,
+  deleteMessageForMe,
+  deleteMessageForEveryone,
+  isAttachmentDeletedForEveryone,
+  deleteMessage,
+  clearAllMessages,
+  getStudyTasks,
+  createStudyTask,
+  updateStudyTask,
+  deleteStudyTask,
+  getStudyNotes,
+  createStudyNote,
+  updateStudyNote,
+  deleteStudyNote,
+};

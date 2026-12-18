@@ -1,0 +1,383 @@
+package com.privateduochat.app;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.DownloadManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.net.Uri;
+import android.net.http.SslError;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.view.Gravity;
+import android.view.View;
+import android.webkit.CookieManager;
+import android.webkit.DownloadListener;
+import android.webkit.GeolocationPermissions;
+import android.webkit.PermissionRequest;
+import android.webkit.SslErrorHandler;
+import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class MainActivity extends Activity {
+    private static final String PREFS_NAME = "duo_chat_prefs";
+    private static final String KEY_SERVER_URL = "server_url";
+    private static final String DEFAULT_SERVER_URL = "https://192.168.1.95:3443";
+    private static final int FILE_CHOOSER_REQ = 1001;
+    private static final int PERMISSION_REQ = 1002;
+
+    private WebView webView;
+    private LinearLayout errorOverlay;
+    private TextView errorUrlText;
+    private ValueCallback<Uri[]> filePathCallback;
+    private PermissionRequest pendingWebPermission;
+    private GeolocationPermissions.Callback pendingGeoCallback;
+    private String pendingGeoOrigin;
+
+    @SuppressLint("SetJavaScriptEnabled")
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.parseColor("#0b0f19"));
+
+        webView = new WebView(this);
+        webView.setBackgroundColor(Color.parseColor("#0b0f19"));
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setGeolocationEnabled(true);
+        settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setAllowFileAccess(true);
+        settings.setAllowContentAccess(true);
+        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+
+        CookieManager.getInstance().setAcceptCookie(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+        }
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                if (errorOverlay != null) {
+                    errorOverlay.setVisibility(View.GONE);
+                }
+            }
+
+            @Override
+            public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                String url = error != null ? error.getUrl() : "";
+                if (isLocalLanUrl(url)) {
+                    handler.proceed();
+                } else {
+                    handler.cancel();
+                }
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                super.onReceivedError(view, request, error);
+                if (request != null && request.isForMainFrame()) {
+                    showErrorOverlay();
+                }
+            }
+        });
+
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                runOnUiThread(() -> {
+                    if (hasMediaPermissions()) {
+                        request.grant(request.getResources());
+                    } else {
+                        pendingWebPermission = request;
+                        requestAllAppPermissions();
+                    }
+                });
+            }
+
+            @Override
+            public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
+                runOnUiThread(() -> {
+                    if (hasLocationPermissions()) {
+                        callback.invoke(origin, true, false);
+                    } else {
+                        pendingGeoOrigin = origin;
+                        pendingGeoCallback = callback;
+                        requestAllAppPermissions();
+                    }
+                });
+            }
+
+            @Override
+            public boolean onShowFileChooser(
+                    WebView view,
+                    ValueCallback<Uri[]> filePathCb,
+                    FileChooserParams fileChooserParams
+            ) {
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                }
+                filePathCallback = filePathCb;
+                try {
+                    Intent intent = fileChooserParams.createIntent();
+                    startActivityForResult(intent, FILE_CHOOSER_REQ);
+                    return true;
+                } catch (Exception e) {
+                    filePathCallback = null;
+                    Toast.makeText(MainActivity.this, "Cannot open file picker", Toast.LENGTH_SHORT).show();
+                    return false;
+                }
+            }
+        });
+
+        webView.setDownloadListener(new DownloadListener() {
+            @Override
+            public void onDownloadStart(
+                    String url,
+                    String userAgent,
+                    String contentDisposition,
+                    String mimeType,
+                    long contentLength
+            ) {
+                try {
+                    DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                    String cookies = CookieManager.getInstance().getCookie(url);
+                    if (cookies != null) {
+                        req.addRequestHeader("Cookie", cookies);
+                    }
+                    req.addRequestHeader("User-Agent", userAgent);
+                    String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
+                    req.setTitle(fileName);
+                    req.setDescription("Downloading from Study...");
+                    req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+                    DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+                    if (dm != null) {
+                        dm.enqueue(req);
+                        Toast.makeText(MainActivity.this, "Downloading " + fileName, Toast.LENGTH_SHORT).show();
+                    }
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Download failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+
+        root.addView(webView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+
+        // Offline / Server URL configuration overlay (shown only if server cannot be reached)
+        errorOverlay = new LinearLayout(this);
+        errorOverlay.setOrientation(LinearLayout.VERTICAL);
+        errorOverlay.setGravity(Gravity.CENTER);
+        errorOverlay.setBackgroundColor(Color.parseColor("#0b0f19"));
+        errorOverlay.setPadding(64, 64, 64, 64);
+        errorOverlay.setVisibility(View.GONE);
+
+        TextView title = new TextView(this);
+        title.setText("Cannot Reach Server");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(22f);
+        title.setGravity(Gravity.CENTER);
+        errorOverlay.addView(title);
+
+        errorUrlText = new TextView(this);
+        errorUrlText.setTextColor(Color.parseColor("#94a3b8"));
+        errorUrlText.setTextSize(14f);
+        errorUrlText.setGravity(Gravity.CENTER);
+        errorUrlText.setPadding(0, 16, 0, 32);
+        errorOverlay.addView(errorUrlText);
+
+        Button retryBtn = new Button(this);
+        retryBtn.setText("Retry Connection");
+        retryBtn.setOnClickListener(v -> loadCurrentServer());
+        errorOverlay.addView(retryBtn);
+
+        Button changeUrlBtn = new Button(this);
+        changeUrlBtn.setText("Change Server URL");
+        changeUrlBtn.setOnClickListener(v -> showServerUrlDialog());
+        errorOverlay.addView(changeUrlBtn);
+
+        root.addView(errorOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+
+        setContentView(root);
+        requestAllAppPermissions();
+        loadCurrentServer();
+    }
+
+    private boolean isLocalLanUrl(String url) {
+        if (url == null) return false;
+        try {
+            String host = Uri.parse(url).getHost();
+            if (host == null) return false;
+            return host.equals("localhost")
+                    || host.equals("127.0.0.1")
+                    || host.startsWith("192.168.")
+                    || host.startsWith("10.")
+                    || host.startsWith("172.");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private String getServerUrl() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        return prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL);
+    }
+
+    private void saveServerUrl(String url) {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        prefs.edit().putString(KEY_SERVER_URL, url).apply();
+    }
+
+    private void loadCurrentServer() {
+        if (errorOverlay != null) {
+            errorOverlay.setVisibility(View.GONE);
+        }
+        webView.clearCache(false);
+        webView.loadUrl(getServerUrl());
+    }
+
+    private void showErrorOverlay() {
+        runOnUiThread(() -> {
+            errorUrlText.setText("Server: " + getServerUrl() + "\nMake sure your server is running and phone is on the same Wi-Fi (or set your live hosted URL).");
+            errorOverlay.setVisibility(View.VISIBLE);
+        });
+    }
+
+    private void showServerUrlDialog() {
+        final EditText input = new EditText(this);
+        input.setText(getServerUrl());
+        input.setSingleLine(true);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Server URL")
+                .setMessage("Enter your local Wi-Fi or hosted HTTPS URL (e.g. https://192.168.1.95:3443 or https://your-app.onrender.com)")
+                .setView(input)
+                .setPositiveButton("Save & Connect", (dialog, which) -> {
+                    String next = input.getText().toString().trim();
+                    if (!next.startsWith("http://") && !next.startsWith("https://")) {
+                        next = "https://" + next;
+                    }
+                    saveServerUrl(next);
+                    loadCurrentServer();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private boolean hasMediaPermissions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        return checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasLocationPermissions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestAllAppPermissions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+        String[] required = new String[]{
+                Manifest.permission.CAMERA,
+                Manifest.permission.RECORD_AUDIO,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+                Manifest.permission.READ_PHONE_STATE,
+                Manifest.permission.CALL_PHONE,
+                Manifest.permission.READ_CALL_LOG
+        };
+        List<String> missing = new ArrayList<>();
+        for (String perm : required) {
+            if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
+                missing.add(perm);
+            }
+        }
+        if (!missing.isEmpty()) {
+            requestPermissions(missing.toArray(new String[0]), PERMISSION_REQ);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == PERMISSION_REQ) {
+            if (pendingWebPermission != null) {
+                try {
+                    pendingWebPermission.grant(pendingWebPermission.getResources());
+                } catch (Exception ignored) {
+                }
+                pendingWebPermission = null;
+            }
+            if (pendingGeoCallback != null) {
+                try {
+                    pendingGeoCallback.invoke(pendingGeoOrigin, hasLocationPermissions(), false);
+                } catch (Exception ignored) {
+                }
+                pendingGeoCallback = null;
+                pendingGeoOrigin = null;
+            }
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == FILE_CHOOSER_REQ && filePathCallback != null) {
+            Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+            filePathCallback.onReceiveValue(results);
+            filePathCallback = null;
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (webView != null) {
+            webView.clearCache(false);
+            webView.evaluateJavascript("if(window.AppUpdater){window.AppUpdater.checkNow();}", null);
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (webView != null && webView.canGoBack()) {
+            webView.goBack();
+        } else {
+            super.onBackPressed();
+        }
+    }
+}

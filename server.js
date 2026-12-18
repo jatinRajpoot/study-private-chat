@@ -1,0 +1,1435 @@
+require('dotenv').config();
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const https = require('node:https');
+const os = require('node:os');
+const path = require('node:path');
+const express = require('express');
+const cookieParser = require('cookie-parser');
+const bcrypt = require('bcryptjs');
+const multer = require('multer');
+const { Server } = require('socket.io');
+
+const db = require('./src/db');
+const auth = require('./src/auth');
+const studyAi = require('./src/studyAi');
+
+const PORT = Number(process.env.PORT) || 3000;
+const HTTPS_PORT = Number(process.env.HTTPS_PORT) || 3443;
+const PFX_PATH = path.join(__dirname, 'data', 'server.pfx');
+const UPLOADS_DIR = path.join(__dirname, 'uploads');
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, {
+  transports: ['websocket', 'polling'],
+  perMessageDeflate: false,
+  pingInterval: 15000,
+  pingTimeout: 10000,
+});
+
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+// Security headers (anti-XSS, anti-clickjacking, block browser screen-capture APIs, no caching)
+app.use((req, res, next) => {
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  );
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader(
+    'Permissions-Policy',
+    'display-capture=(), camera=(self), microphone=(self), geolocation=(self), usb=()'
+  );
+  if (req.path.startsWith('/api/') || req.path.startsWith('/uploads/')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+  }
+  next();
+});
+
+app.use(express.json({ limit: '1mb' }));
+app.use(cookieParser());
+app.use(
+  express.static(path.join(__dirname, 'public'), {
+    setHeaders: (res, filePath) => {
+      if (/\.(html|js|css|json)$/i.test(filePath)) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+      } else {
+        res.setHeader('Cache-Control', 'no-cache');
+      }
+    },
+  })
+);
+
+// --- Live Over-The-Air (OTA) App Version Tracking ---
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const WATCHED_ASSETS = ['index.html', 'styles.css', 'chat.js', 'study.js', 'security.js', 'updater.js', 'sw.js', 'manifest.json', 'admin.html', 'admin.js'];
+const WATCHED_BACKEND = ['server.js', 'package.json', 'src/db.js', 'src/auth.js', 'src/studyAi.js'];
+let manualBumpNonce = 0;
+let currentAppVersion = '';
+let currentAppUpdatedAt = new Date().toISOString();
+
+function computeAppVersion() {
+  const hash = crypto.createHash('sha1');
+  hash.update(`nonce:${manualBumpNonce}|`);
+  for (const file of WATCHED_ASSETS) {
+    const full = path.join(PUBLIC_DIR, file);
+    try {
+      const stat = fs.statSync(full);
+      hash.update(`pub:${file}:${stat.size}:${Math.floor(stat.mtimeMs)}|`);
+    } catch {
+      // file may not exist yet
+    }
+  }
+  for (const file of WATCHED_BACKEND) {
+    const full = path.join(__dirname, file);
+    try {
+      const stat = fs.statSync(full);
+      hash.update(`srv:${file}:${stat.size}:${Math.floor(stat.mtimeMs)}|`);
+    } catch {
+      // ignore
+    }
+  }
+  return hash.digest('hex').slice(0, 12);
+}
+
+function broadcastAppUpdate() {
+  currentAppVersion = computeAppVersion();
+  currentAppUpdatedAt = new Date().toISOString();
+  io.emit('app_update_available', { version: currentAppVersion, updatedAt: currentAppUpdatedAt });
+  adminNs.emit('app_update_available', { version: currentAppVersion, updatedAt: currentAppUpdatedAt });
+  console.log(`[OTA] Pushed live update -> version ${currentAppVersion}`);
+}
+
+currentAppVersion = computeAppVersion();
+
+let watchDebounce = null;
+try {
+  fs.watch(PUBLIC_DIR, (_eventType, filename) => {
+    if (!filename || !WATCHED_ASSETS.includes(String(filename))) return;
+    clearTimeout(watchDebounce);
+    watchDebounce = setTimeout(() => {
+      const nextVersion = computeAppVersion();
+      if (nextVersion && nextVersion !== currentAppVersion) {
+        broadcastAppUpdate();
+      }
+    }, 500);
+  });
+} catch {
+  // fs.watch may not be supported on some filesystems
+}
+
+app.get('/api/version', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.json({ version: currentAppVersion, updatedAt: currentAppUpdatedAt });
+});
+
+// Simple in-memory brute-force / rate limiter
+const loginAttempts = new Map();
+const MAX_LOGIN_FAILS = 5;
+const LOCKOUT_MS = 15 * 60 * 1000;
+
+function checkRateLimit(key) {
+  const entry = loginAttempts.get(key);
+  if (!entry) return { blocked: false };
+  if (entry.blockedUntil && Date.now() < entry.blockedUntil) {
+    const mins = Math.ceil((entry.blockedUntil - Date.now()) / 60000);
+    return { blocked: true, mins };
+  }
+  if (entry.blockedUntil && Date.now() >= entry.blockedUntil) {
+    loginAttempts.delete(key);
+  }
+  return { blocked: false };
+}
+
+function recordLoginFailure(key) {
+  const entry = loginAttempts.get(key) || { count: 0, blockedUntil: 0 };
+  entry.count += 1;
+  if (entry.count >= MAX_LOGIN_FAILS) {
+    entry.blockedUntil = Date.now() + LOCKOUT_MS;
+    entry.count = 0;
+  }
+  loginAttempts.set(key, entry);
+  return entry.blockedUntil > Date.now();
+}
+
+function clearLoginFailures(key) {
+  loginAttempts.delete(key);
+}
+
+// --- Helpers ---
+function getClientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.length > 0) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.socket?.remoteAddress || '';
+}
+
+function safePublicUser(u) {
+  if (!u) return null;
+  return {
+    id: u.id,
+    displayName: u.display_name,
+    isActive: Boolean(u.is_active),
+    lastSeenAt: u.last_seen_at,
+    createdAt: u.created_at,
+    updatedAt: u.updated_at,
+    online: isUserOnline(u.id),
+  };
+}
+
+function safeAdminUser(u) {
+  if (!u) return null;
+  return {
+    ...safePublicUser(u),
+    accessCode: u.access_code || '',
+  };
+}
+
+function safeUserSettings(settings) {
+  return {
+    chatLocked: settings.chatLocked,
+    allowUploads: settings.allowUploads,
+    privacyShield: settings.privacyShield,
+    appTitle: settings.appTitle,
+  };
+}
+
+function removeAttachmentFile(attachmentUrl) {
+  if (!attachmentUrl || !attachmentUrl.startsWith('/uploads/')) return;
+  const filename = path.basename(attachmentUrl);
+  const fullPath = path.join(UPLOADS_DIR, filename);
+  if (fs.existsSync(fullPath)) {
+    try {
+      fs.unlinkSync(fullPath);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+// Track live user sockets: Map<userDbId, Set<Socket>>
+const onlineUserSockets = new Map();
+// Grace-period timers before ending a call on temporary socket disconnect
+const disconnectCallTimers = new Map();
+
+function isUserOnline(userDbId) {
+  const set = onlineUserSockets.get(userDbId);
+  return Boolean(set && set.size > 0);
+}
+
+function broadcastPresence() {
+  const rows = db.getUsers();
+  io.emit('presence_update', { users: rows.map(safePublicUser) });
+  adminNs.emit('presence_update', { users: rows.map(safeAdminUser) });
+}
+
+function disconnectUserSockets(userDbId, reason = 'Your session was ended by admin.') {
+  const sockets = onlineUserSockets.get(userDbId);
+  if (!sockets) return;
+  for (const sock of Array.from(sockets)) {
+    sock.emit('force_logout', { reason });
+    sock.disconnect(true);
+  }
+  onlineUserSockets.delete(userDbId);
+  broadcastPresence();
+}
+
+// --- Multer for attachments ---
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').slice(0, 12);
+    const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}${ext}`;
+    cb(null, unique);
+  },
+});
+
+const ALLOWED_MIME_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'image/heic',
+  'image/heif',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/ogg',
+  'video/x-matroska',
+  'video/3gpp',
+  'application/pdf',
+  'text/plain',
+];
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 100 * 1024 * 1024 }, // 100MB for photos & videos
+  fileFilter: (_req, file, cb) => {
+    if (
+      ALLOWED_MIME_TYPES.includes(file.mimetype) ||
+      (file.mimetype && (file.mimetype.startsWith('image/') || file.mimetype.startsWith('video/')))
+    ) {
+      return cb(null, true);
+    }
+    return cb(new Error('File type not allowed. Only photos, videos, PDF, and TXT are permitted.'));
+  },
+});
+
+function formatMessageForUser(m, viewerId) {
+  const hiddenFor = db.parseDeletedForUsers(m.deleted_for_users);
+  if (hiddenFor.includes(viewerId)) return null;
+
+  const base = {
+    ...m,
+    deleted_for_everyone: Boolean(m.deleted_for_everyone),
+    reply_content: m.reply_deleted_for_everyone
+      ? 'This message was deleted'
+      : m.reply_content,
+  };
+  delete base.deleted_for_users;
+
+  if (base.deleted_for_everyone) {
+    base.content = '';
+    base.attachment_url = null;
+    base.attachment_name = null;
+    base.attachment_type = null;
+  }
+  return base;
+}
+
+function formatMessageForAdmin(m) {
+  return {
+    ...m,
+    deleted_for_everyone: Boolean(m.deleted_for_everyone),
+    deleted_for_users: db.parseDeletedForUsers(m.deleted_for_users),
+  };
+}
+
+// Protected uploads route (only logged-in users or admin can view/download attachments)
+app.get('/uploads/:filename', (req, res) => {
+  const user = auth.verifyUserToken(req.cookies?.[auth.USER_COOKIE]);
+  const admin = auth.verifyAdminToken(req.cookies?.[auth.ADMIN_COOKIE]);
+  if (!user && !admin) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  const filename = path.basename(req.params.filename);
+  const urlPath = `/uploads/${filename}`;
+  if (!admin && db.isAttachmentDeletedForEveryone(urlPath)) {
+    return res.status(404).json({ error: 'File was deleted.' });
+  }
+  const filePath = path.join(UPLOADS_DIR, filename);
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).json({ error: 'File not found.' });
+  }
+  if (req.query.download === '1') {
+    const requestedName = String(req.query.name || filename).replace(/[\r\n"\\/]/g, '_').slice(0, 180) || filename;
+    return res.download(filePath, requestedName);
+  }
+  return res.sendFile(filePath);
+});
+
+// Page routes
+app.get('/healthz', (_req, res) => {
+  res.status(200).json({ ok: true });
+});
+
+app.get('/admin', (_req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'admin.html'));
+});
+
+// --- Public App Config ---
+app.get('/api/config', (_req, res) => {
+  const settings = db.getSettings();
+  res.json({ appTitle: settings.appTitle });
+});
+
+// ==========================================
+// USER AUTH & CHAT REST ROUTES
+// ==========================================
+app.post('/api/auth/login', (req, res) => {
+  const ip = getClientIp(req);
+  const rlKey = `user:${ip}`;
+  const rl = checkRateLimit(rlKey);
+  if (rl.blocked) {
+    return res.status(429).json({
+      error: `Too many failed attempts. Locked for ${rl.mins} minute(s).`,
+    });
+  }
+
+  const code = String(req.body?.code || '').trim();
+
+  if (!db.isValidCode(code)) {
+    return res.status(400).json({ error: 'Please enter a valid 4-digit code.' });
+  }
+
+  // Check if this is the special Study Work code
+  const currentSettings = db.getSettings();
+  if (currentSettings.studyCodeEnabled && code === currentSettings.studyCode) {
+    clearLoginFailures(rlKey);
+    res.clearCookie(auth.USER_COOKIE, auth.clearCookieOptions());
+    res.cookie(auth.STUDY_COOKIE, auth.signStudyToken(), auth.cookieOptions());
+    db.addAuditLog('user', 'Study Mode', 'STUDY_MODE_OPENED', 'Opened Study Work via special 4-digit code', ip);
+    adminNs.emit('audit_updated');
+    return res.json({
+      mode: 'study',
+      settings: safeUserSettings(currentSettings),
+    });
+  }
+
+  const user = db.getUserByAccessCode(code);
+  if (!user) {
+    const lockedNow = recordLoginFailure(rlKey);
+    db.addAuditLog(
+      'user',
+      'unknown',
+      lockedNow ? 'BRUTE_FORCE_BLOCKED' : 'LOGIN_FAILED',
+      lockedNow ? 'IP temporarily locked after 5 failed code attempts' : 'Invalid 4-digit code',
+      ip
+    );
+    adminNs.emit('audit_updated');
+    return res.status(401).json({ error: 'Invalid 4-digit code. Please check with the admin.' });
+  }
+
+  if (!user.is_active) {
+    db.addAuditLog('user', user.display_name, 'LOGIN_BLOCKED', 'Account disabled', ip);
+    adminNs.emit('audit_updated');
+    return res.status(403).json({ error: 'Your access has been disabled by the admin.' });
+  }
+
+  clearLoginFailures(rlKey);
+
+  // Enforce single active session: invalidate any previous session for this user
+  const freshUser = db.revokeUserSessions(user.id);
+  disconnectUserSockets(freshUser.id, 'Logged in from another device/tab. Previous session closed.');
+
+  db.updateUserLastSeen(freshUser.id);
+  const token = auth.signUserToken(freshUser);
+  res.clearCookie(auth.STUDY_COOKIE, auth.clearCookieOptions());
+  res.cookie(auth.USER_COOKIE, token, auth.cookieOptions());
+
+  db.addAuditLog('user', freshUser.display_name, 'LOGIN_SUCCESS', 'Logged in via 4-digit code', ip);
+  adminNs.emit('audit_updated');
+
+  const allUsers = db.getUsers().map(safePublicUser);
+  const me = allUsers.find((u) => u.id === freshUser.id);
+  const partner = allUsers.find((u) => u.id !== freshUser.id) || null;
+  res.json({
+    mode: 'chat',
+    user: me,
+    partner,
+    users: allUsers,
+    settings: safeUserSettings(db.getSettings()),
+  });
+});
+
+// Client security alert reporting (DevTools, PrintScreen, screen-capture attempt, etc.)
+app.post('/api/security/alert', auth.requireUser, (req, res) => {
+  const eventType = String(req.body?.type || 'SECURITY_EVENT').slice(0, 40).toUpperCase();
+  const details = String(req.body?.details || '').slice(0, 200);
+  db.addAuditLog('user', req.user.display_name, `ALERT_${eventType}`, details, getClientIp(req));
+  adminNs.emit('audit_updated');
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const user = auth.verifyUserToken(req.cookies?.[auth.USER_COOKIE]);
+  if (user) {
+    db.updateUserLastSeen(user.id);
+    db.revokeUserSessions(user.id);
+    const sockets = onlineUserSockets.get(user.id);
+    if (sockets) {
+      for (const sock of Array.from(sockets)) {
+        sock.disconnect(true);
+      }
+      onlineUserSockets.delete(user.id);
+      broadcastPresence();
+    }
+    db.addAuditLog('user', user.display_name, 'LOGOUT', 'User signed out', getClientIp(req));
+    adminNs.emit('audit_updated');
+  }
+  res.clearCookie(auth.USER_COOKIE, auth.clearCookieOptions());
+  res.clearCookie(auth.STUDY_COOKIE, auth.clearCookieOptions());
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', (req, res) => {
+  const user = auth.verifyUserToken(req.cookies?.[auth.USER_COOKIE]);
+  if (user) {
+    const allUsers = db.getUsers().map(safePublicUser);
+    const me = allUsers.find((u) => u.id === user.id);
+    const partner = allUsers.find((u) => u.id !== user.id) || null;
+    return res.json({
+      mode: 'chat',
+      user: me,
+      partner,
+      users: allUsers,
+      settings: safeUserSettings(db.getSettings()),
+    });
+  }
+
+  const study = auth.verifyStudyToken(req.cookies?.[auth.STUDY_COOKIE]);
+  if (study) {
+    return res.json({
+      mode: 'study',
+      settings: safeUserSettings(db.getSettings()),
+    });
+  }
+
+  return res.status(401).json({ error: 'Unauthorized. Please log in.' });
+});
+
+// ==========================================
+// STUDY AI AGENT ROUTES (Default Landing Screen)
+// ==========================================
+app.get('/api/study/ai/status', (_req, res) => {
+  res.json({ provider: studyAi.getConfiguredServerProvider() });
+});
+
+app.post('/api/study/ai', async (req, res) => {
+  const message = String(req.body?.message || '').trim();
+  if (!message) {
+    return res.status(400).json({ error: 'Please enter a study question.' });
+  }
+  const history = Array.isArray(req.body?.history) ? req.body.history : [];
+  const subject = String(req.body?.subject || 'All Subjects').slice(0, 40);
+  const mode = String(req.body?.mode || 'explain').slice(0, 30);
+  const customProvider = req.body?.customProvider ? String(req.body.customProvider) : '';
+  const customApiKey = req.body?.customApiKey ? String(req.body.customApiKey) : '';
+
+  try {
+    const result = await studyAi.askStudyAgent({
+      message,
+      history,
+      subject,
+      mode,
+      customProvider,
+      customApiKey,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({ error: err?.message || 'AI Study Agent could not respond right now.' });
+  }
+});
+
+// Legacy study data routes kept for compatibility
+app.get('/api/study/data', auth.requireStudy, (_req, res) => {
+  res.json({
+    tasks: db.getStudyTasks(),
+    notes: db.getStudyNotes(),
+  });
+});
+
+app.post('/api/study/tasks', auth.requireStudy, (req, res) => {
+  const title = String(req.body?.title || '').trim();
+  if (!title) {
+    return res.status(400).json({ error: 'Task title is required.' });
+  }
+  const task = db.createStudyTask({
+    title,
+    subject: req.body?.subject,
+    priority: req.body?.priority,
+  });
+  res.status(201).json({ task });
+});
+
+app.patch('/api/study/tasks/:id', auth.requireStudy, (req, res) => {
+  const id = Number(req.params.id);
+  const updated = db.updateStudyTask(id, {
+    isDone: req.body?.isDone,
+    title: req.body?.title,
+    subject: req.body?.subject,
+    priority: req.body?.priority,
+  });
+  if (!updated) {
+    return res.status(404).json({ error: 'Task not found.' });
+  }
+  res.json({ task: updated });
+});
+
+app.delete('/api/study/tasks/:id', auth.requireStudy, (req, res) => {
+  const id = Number(req.params.id);
+  if (!db.deleteStudyTask(id)) {
+    return res.status(404).json({ error: 'Task not found.' });
+  }
+  res.json({ ok: true, id });
+});
+
+app.post('/api/study/notes', auth.requireStudy, (req, res) => {
+  const title = String(req.body?.title || '').trim();
+  const content = String(req.body?.content || '').trim();
+  if (!title && !content) {
+    return res.status(400).json({ error: 'Note title or content is required.' });
+  }
+  const note = db.createStudyNote({
+    title: title || 'Untitled Note',
+    subject: req.body?.subject,
+    content,
+  });
+  res.status(201).json({ note });
+});
+
+app.patch('/api/study/notes/:id', auth.requireStudy, (req, res) => {
+  const id = Number(req.params.id);
+  const updated = db.updateStudyNote(id, {
+    title: req.body?.title,
+    subject: req.body?.subject,
+    content: req.body?.content,
+  });
+  if (!updated) {
+    return res.status(404).json({ error: 'Note not found.' });
+  }
+  res.json({ note: updated });
+});
+
+app.delete('/api/study/notes/:id', auth.requireStudy, (req, res) => {
+  const id = Number(req.params.id);
+  if (!db.deleteStudyNote(id)) {
+    return res.status(404).json({ error: 'Note not found.' });
+  }
+  res.json({ ok: true, id });
+});
+
+app.get('/api/messages', auth.requireUser, (req, res) => {
+  const rawPeer = req.query.peerId;
+  const peerId = rawPeer && rawPeer !== 'group' && Number.isInteger(Number(rawPeer)) ? Number(rawPeer) : null;
+  const changed = db.markMessagesReadBy(req.user.id, peerId);
+  if (changed > 0) {
+    io.emit('messages_read', { readerId: req.user.id, peerId });
+    adminNs.emit('messages_read', { readerId: req.user.id, peerId });
+  }
+  const messages = db
+    .getMessagesForRoom({ userId: req.user.id, peerId, limit: 500 })
+    .map((m) => formatMessageForUser(m, req.user.id))
+    .filter(Boolean);
+  res.json({ messages });
+});
+
+// User deletes a message ("me" = hide only for self, "both" = show "This message was deleted" to both; admin still sees original)
+app.post('/api/messages/:id/delete', auth.requireUser, (req, res) => {
+  const id = Number(req.params.id);
+  const scope = String(req.body?.scope || 'me').toLowerCase();
+
+  if (scope !== 'me' && scope !== 'both') {
+    return res.status(400).json({ error: 'Invalid delete scope. Use "me" or "both".' });
+  }
+
+  if (scope === 'me') {
+    const updated = db.deleteMessageForMe(id, req.user.id);
+    if (!updated) {
+      return res.status(404).json({ error: 'Message not found.' });
+    }
+    db.addAuditLog(
+      'user',
+      req.user.display_name,
+      'MESSAGE_DELETED_FOR_ME',
+      `Hid message #${id} for self (still visible to partner & admin)`,
+      getClientIp(req)
+    );
+    adminNs.emit('message_updated_admin', formatMessageForAdmin(updated));
+    adminNs.emit('audit_updated');
+    return res.json({ ok: true, id, scope: 'me' });
+  }
+
+  const result = db.deleteMessageForEveryone(id, req.user.id);
+  if (result.error) {
+    return res.status(result.statusCode || 400).json({ error: result.error });
+  }
+
+  db.addAuditLog(
+    'user',
+    req.user.display_name,
+    'MESSAGE_DELETED_FOR_BOTH',
+    `Deleted message #${id} for both users (original still visible to admin)`,
+    getClientIp(req)
+  );
+  io.emit('message_deleted_for_everyone', { id });
+  adminNs.emit('message_updated_admin', formatMessageForAdmin(result.message));
+  adminNs.emit('audit_updated');
+  return res.json({ ok: true, id, scope: 'both' });
+});
+
+app.post('/api/upload', auth.requireUser, (req, res) => {
+  const settings = db.getSettings();
+  if (settings.chatLocked) {
+    return res.status(403).json({ error: 'Chat is currently locked by admin.' });
+  }
+  if (!settings.allowUploads) {
+    return res.status(403).json({ error: 'File uploads are disabled by admin.' });
+  }
+
+  upload.single('file')(req, res, (err) => {
+    if (err) {
+      return res.status(400).json({ error: err.message || 'Upload failed.' });
+    }
+    if (!req.file) {
+      return res.status(400).json({ error: 'No file provided.' });
+    }
+    res.json({
+      url: `/uploads/${req.file.filename}`,
+      name: req.file.originalname,
+      type: req.file.mimetype,
+    });
+  });
+});
+
+// ==========================================
+// ADMIN AUTH & FULL CONTROL REST ROUTES
+// ==========================================
+app.post('/api/admin/login', (req, res) => {
+  const ip = getClientIp(req);
+  const rlKey = `admin:${ip}`;
+  const rl = checkRateLimit(rlKey);
+  if (rl.blocked) {
+    return res.status(429).json({
+      error: `Too many failed admin logins. Locked for ${rl.mins} minute(s).`,
+    });
+  }
+
+  const username = String(req.body?.username || '').trim();
+  const password = String(req.body?.password || '');
+
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Username and password are required.' });
+  }
+
+  const admin = db.getAdminByUsername(username);
+  if (!admin || !bcrypt.compareSync(password, admin.password_hash)) {
+    const lockedNow = recordLoginFailure(rlKey);
+    db.addAuditLog(
+      'admin',
+      username || 'unknown',
+      lockedNow ? 'ADMIN_BRUTE_FORCE_BLOCKED' : 'ADMIN_LOGIN_FAILED',
+      lockedNow ? 'IP temporarily locked after 5 failed attempts' : 'Invalid credentials',
+      ip
+    );
+    return res.status(401).json({ error: 'Invalid admin credentials.' });
+  }
+
+  clearLoginFailures(rlKey);
+  const token = auth.signAdminToken(admin);
+  res.cookie(auth.ADMIN_COOKIE, token, auth.cookieOptions());
+  db.addAuditLog('admin', admin.username, 'ADMIN_LOGIN', 'Admin signed in', ip);
+
+  res.json({
+    admin: { id: admin.id, username: admin.username },
+  });
+});
+
+app.post('/api/admin/logout', (req, res) => {
+  const admin = auth.verifyAdminToken(req.cookies?.[auth.ADMIN_COOKIE]);
+  if (admin) {
+    db.addAuditLog('admin', admin.username, 'ADMIN_LOGOUT', 'Admin signed out', getClientIp(req));
+  }
+  res.clearCookie(auth.ADMIN_COOKIE, { path: '/' });
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/me', auth.requireAdmin, (req, res) => {
+  res.json({
+    admin: { id: req.admin.id, username: req.admin.username },
+  });
+});
+
+app.post('/api/admin/password', auth.requireAdmin, (req, res) => {
+  const currentPassword = String(req.body?.currentPassword || '');
+  const newPassword = String(req.body?.newPassword || '');
+
+  if (!currentPassword || newPassword.length < 6) {
+    return res.status(400).json({ error: 'Current password and a new password (min 6 chars) are required.' });
+  }
+
+  if (!bcrypt.compareSync(currentPassword, req.admin.password_hash)) {
+    return res.status(400).json({ error: 'Current password is incorrect.' });
+  }
+
+  const updated = db.updateAdminPassword(req.admin.id, newPassword);
+  const token = auth.signAdminToken(updated);
+  res.cookie(auth.ADMIN_COOKIE, token, auth.cookieOptions());
+  db.addAuditLog('admin', req.admin.username, 'ADMIN_PASSWORD_CHANGED', 'Admin updated password', getClientIp(req));
+
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/overview', auth.requireAdmin, (_req, res) => {
+  const users = db.getUsers().map(safeAdminUser);
+  const messages = db.getMessages(500).map(formatMessageForAdmin);
+  const settings = db.getSettings();
+  const auditLogs = db.getAuditLogs(100);
+
+  res.json({
+    maxUsers: db.MAX_USERS,
+    users,
+    messages,
+    settings,
+    auditLogs,
+  });
+});
+
+// Create both connected users at once with their 4-digit codes
+app.post('/api/admin/users/pair', auth.requireAdmin, (req, res) => {
+  const user1 = req.body?.user1 || {};
+  const user2 = req.body?.user2 || {};
+
+  if (!String(user1.displayName || '').trim() || !String(user2.displayName || '').trim()) {
+    return res.status(400).json({ error: 'Please enter names for both Person 1 and Person 2.' });
+  }
+
+  try {
+    const created = db.createUserPair(user1, user2);
+    db.addAuditLog(
+      'admin',
+      req.admin.username,
+      'USER_PAIR_CREATED',
+      `Created connected pair: "${created[0].display_name}" & "${created[1].display_name}"`,
+      getClientIp(req)
+    );
+    broadcastPresence();
+    adminNs.emit('audit_updated');
+    res.status(201).json({ users: created.map(safeAdminUser) });
+  } catch (err) {
+    res.status(err.statusCode || 400).json({ error: err.message });
+  }
+});
+
+// Create one of the 2 allowed users with a 4-digit code
+app.post('/api/admin/users', auth.requireAdmin, (req, res) => {
+  const displayName = String(req.body?.displayName || '').trim();
+  const accessCode = req.body?.accessCode !== undefined ? String(req.body.accessCode).trim() : '';
+
+  if (!displayName) {
+    return res.status(400).json({ error: 'Display name is required.' });
+  }
+  if (accessCode && !db.isValidCode(accessCode)) {
+    return res.status(400).json({ error: 'Access code must be exactly 4 digits (0-9).' });
+  }
+
+  try {
+    const created = db.createUser({ displayName, accessCode });
+    db.addAuditLog(
+      'admin',
+      req.admin.username,
+      'USER_CREATED',
+      `Created user "${created.display_name}" with 4-digit code`,
+      getClientIp(req)
+    );
+    broadcastPresence();
+    adminNs.emit('audit_updated');
+    res.status(201).json({ user: safeAdminUser(created) });
+  } catch (err) {
+    res.status(err.statusCode || 400).json({ error: err.message });
+  }
+});
+
+// Update user (display name, 4-digit access code, enable/disable)
+app.patch('/api/admin/users/:id', auth.requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const { displayName, accessCode, isActive } = req.body || {};
+
+  if (displayName !== undefined && String(displayName).trim().length === 0) {
+    return res.status(400).json({ error: 'Display name cannot be empty.' });
+  }
+  if (accessCode !== undefined && accessCode !== '' && !db.isValidCode(accessCode)) {
+    return res.status(400).json({ error: 'Access code must be exactly 4 digits (0-9).' });
+  }
+
+  try {
+    const before = db.getUserById(id);
+    if (!before) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+    const updated = db.updateUser(id, {
+      displayName: displayName !== undefined ? String(displayName) : undefined,
+      accessCode: accessCode !== undefined ? String(accessCode) : undefined,
+      isActive: isActive !== undefined ? Boolean(isActive) : undefined,
+    });
+
+    const changes = [];
+    if (displayName && displayName.trim() !== before.display_name) changes.push(`name->${updated.display_name}`);
+    if (accessCode && String(accessCode).trim() !== before.access_code) changes.push('4-digit code changed');
+    if (isActive !== undefined && Boolean(isActive) !== Boolean(before.is_active)) {
+      changes.push(isActive ? 'enabled' : 'disabled');
+    }
+
+    db.addAuditLog(
+      'admin',
+      req.admin.username,
+      'USER_UPDATED',
+      `Updated "${updated.display_name}": ${changes.join(', ') || 'no changes'}`,
+      getClientIp(req)
+    );
+
+    if (!updated.is_active) {
+      disconnectUserSockets(updated.id, 'Your access has been disabled by the admin.');
+    } else if (accessCode && String(accessCode).trim() !== before.access_code) {
+      disconnectUserSockets(updated.id, 'Your 4-digit code was changed by the admin. Please enter the new code.');
+    }
+
+    broadcastPresence();
+    adminNs.emit('audit_updated');
+    res.json({ user: safeAdminUser(updated) });
+  } catch (err) {
+    res.status(err.statusCode || 400).json({ error: err.message });
+  }
+});
+
+// Force logout a user
+app.post('/api/admin/users/:id/force-logout', auth.requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  try {
+    const user = db.revokeUserSessions(id);
+    disconnectUserSockets(user.id, 'You were logged out by the admin.');
+    db.addAuditLog(
+      'admin',
+      req.admin.username,
+      'USER_FORCE_LOGOUT',
+      `Forced logout for "${user.display_name}"`,
+      getClientIp(req)
+    );
+    adminNs.emit('audit_updated');
+    res.json({ ok: true, user: safeAdminUser(user) });
+  } catch (err) {
+    res.status(err.statusCode || 400).json({ error: err.message });
+  }
+});
+
+// Delete a user
+app.delete('/api/admin/users/:id', auth.requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  try {
+    const deleted = db.deleteUser(id);
+    disconnectUserSockets(deleted.id, 'Your access was removed by the admin.');
+    db.addAuditLog(
+      'admin',
+      req.admin.username,
+      'USER_DELETED',
+      `Deleted user "${deleted.display_name}"`,
+      getClientIp(req)
+    );
+    broadcastPresence();
+    io.emit('messages_sync_required');
+    adminNs.emit('messages_sync_required');
+    adminNs.emit('audit_updated');
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(err.statusCode || 400).json({ error: err.message });
+  }
+});
+
+// Admin messages management
+app.get('/api/admin/messages', auth.requireAdmin, (_req, res) => {
+  res.json({ messages: db.getMessages(500).map(formatMessageForAdmin) });
+});
+
+app.delete('/api/admin/messages/:id', auth.requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const deleted = db.deleteMessage(id);
+  if (!deleted) {
+    return res.status(404).json({ error: 'Message not found.' });
+  }
+  removeAttachmentFile(deleted.attachment_url);
+  db.addAuditLog(
+    'admin',
+    req.admin.username,
+    'MESSAGE_DELETED',
+    `Deleted message #${id} from "${deleted.sender_user_id}"`,
+    getClientIp(req)
+  );
+  io.emit('message_deleted', { id });
+  adminNs.emit('message_deleted', { id });
+  adminNs.emit('audit_updated');
+  res.json({ ok: true, id });
+});
+
+app.delete('/api/admin/messages', auth.requireAdmin, (req, res) => {
+  const { deletedCount, attachments } = db.clearAllMessages();
+  for (const row of attachments) {
+    removeAttachmentFile(row.attachment_url);
+  }
+  db.addAuditLog(
+    'admin',
+    req.admin.username,
+    'CHAT_CLEARED',
+    `Cleared ${deletedCount} messages`,
+    getClientIp(req)
+  );
+  io.emit('chat_cleared');
+  adminNs.emit('chat_cleared');
+  adminNs.emit('audit_updated');
+  res.json({ ok: true, deletedCount });
+});
+
+app.get('/api/admin/messages/export', auth.requireAdmin, (req, res) => {
+  const format = String(req.query.format || 'txt').toLowerCase();
+  const messages = db.getMessages(10000);
+  db.addAuditLog(
+    'admin',
+    req.admin.username,
+    'CHAT_EXPORTED',
+    `Exported ${messages.length} messages as ${format}`,
+    getClientIp(req)
+  );
+  adminNs.emit('audit_updated');
+
+  if (format === 'json') {
+    res.setHeader('Content-Disposition', 'attachment; filename="chat-export.json"');
+    res.setHeader('Content-Type', 'application/json');
+    return res.send(JSON.stringify(messages, null, 2));
+  }
+
+  const lines = messages.map((m) => {
+    const att = m.attachment_name ? ` [Attachment: ${m.attachment_name}]` : '';
+    return `[${m.created_at}] ${m.sender_name} (${m.sender_user_id}): ${m.content}${att}`;
+  });
+  res.setHeader('Content-Disposition', 'attachment; filename="chat-export.txt"');
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  return res.send(lines.join('\n') || 'No messages yet.');
+});
+
+// Admin settings
+app.patch('/api/admin/settings', auth.requireAdmin, (req, res) => {
+  const { chatLocked, allowUploads, privacyShield, appTitle, studyCodeEnabled, studyCode } = req.body || {};
+  const changes = [];
+
+  if (studyCode !== undefined) {
+    const trimmedCode = String(studyCode).trim();
+    if (!db.isValidCode(trimmedCode)) {
+      return res.status(400).json({ error: 'Study Work code must be exactly 4 digits (0-9).' });
+    }
+    const conflictingUser = db.getUserByAccessCode(trimmedCode);
+    if (conflictingUser) {
+      return res.status(409).json({
+        error: `Code ${trimmedCode} is already assigned to chat user "${conflictingUser.display_name}". Choose a different 4-digit code.`,
+      });
+    }
+    db.setSetting('study_code', trimmedCode);
+    changes.push(`study code->${trimmedCode}`);
+  }
+
+  if (studyCodeEnabled !== undefined) {
+    db.setSetting('study_code_enabled', Boolean(studyCodeEnabled));
+    changes.push(studyCodeEnabled ? 'enabled study work code' : 'disabled study work code');
+  }
+
+  if (chatLocked !== undefined) {
+    db.setSetting('chat_locked', Boolean(chatLocked));
+    changes.push(chatLocked ? 'locked chat' : 'unlocked chat');
+  }
+  if (allowUploads !== undefined) {
+    db.setSetting('allow_uploads', Boolean(allowUploads));
+    changes.push(allowUploads ? 'enabled uploads' : 'disabled uploads');
+  }
+  if (privacyShield !== undefined) {
+    db.setSetting('privacy_shield', Boolean(privacyShield));
+    changes.push(privacyShield ? 'enabled privacy shield' : 'disabled privacy shield');
+  }
+  if (appTitle !== undefined && String(appTitle).trim().length > 0) {
+    db.setSetting('app_title', String(appTitle).trim().slice(0, 60));
+    changes.push(`title->${String(appTitle).trim()}`);
+  }
+
+  const settings = db.getSettings();
+  db.addAuditLog(
+    'admin',
+    req.admin.username,
+    'SETTINGS_UPDATED',
+    changes.join(', ') || 'updated settings',
+    getClientIp(req)
+  );
+
+  io.emit('settings_updated', safeUserSettings(settings));
+  adminNs.emit('settings_updated', settings);
+  adminNs.emit('audit_updated');
+  res.json({ settings });
+});
+
+app.get('/api/admin/audit-logs', auth.requireAdmin, (_req, res) => {
+  res.json({ auditLogs: db.getAuditLogs(150) });
+});
+
+app.post('/api/admin/push-update', auth.requireAdmin, (req, res) => {
+  manualBumpNonce += 1;
+  broadcastAppUpdate();
+  db.addAuditLog('admin', req.admin.username, 'OTA_UPDATE_PUSHED', `Pushed live update (${currentAppVersion}) to all devices`, getClientIp(req));
+  adminNs.emit('audit_updated');
+  res.json({ ok: true, version: currentAppVersion, updatedAt: currentAppUpdatedAt });
+});
+
+// ==========================================
+// SOCKET.IO: USER NAMESPACE (/)
+// ==========================================
+io.use((socket, next) => {
+  const cookies = auth.parseCookies(socket.handshake.headers.cookie);
+  const user = auth.verifyUserToken(cookies[auth.USER_COOKIE]);
+  if (!user) {
+    return next(new Error('Unauthorized'));
+  }
+  socket.user = user;
+  next();
+});
+
+io.on('connection', (socket) => {
+  const userId = socket.user.id;
+  if (disconnectCallTimers.has(userId)) {
+    clearTimeout(disconnectCallTimers.get(userId));
+    disconnectCallTimers.delete(userId);
+  }
+  if (!onlineUserSockets.has(userId)) {
+    onlineUserSockets.set(userId, new Set());
+  }
+  onlineUserSockets.get(userId).add(socket);
+  db.updateUserLastSeen(userId);
+  broadcastPresence();
+
+  socket.on('send_message', (payload = {}, ack) => {
+    // Re-check user status and chat lock
+    const freshUser = db.getUserById(userId);
+    if (!freshUser || !freshUser.is_active) {
+      if (typeof ack === 'function') ack({ error: 'Account disabled.' });
+      disconnectUserSockets(userId, 'Your account has been disabled by the admin.');
+      return;
+    }
+
+    const settings = db.getSettings();
+    if (settings.chatLocked) {
+      if (typeof ack === 'function') ack({ error: 'Chat is currently locked by admin.' });
+      return;
+    }
+
+    const content = String(payload.content || '').trim().slice(0, 4000);
+    const attachmentUrl = payload.attachmentUrl ? String(payload.attachmentUrl) : null;
+    const attachmentName = payload.attachmentName ? String(payload.attachmentName).slice(0, 200) : null;
+    const attachmentType = payload.attachmentType ? String(payload.attachmentType).slice(0, 100) : null;
+    const replyToId = payload.replyToId ? Number(payload.replyToId) : null;
+    const recipientId =
+      payload.recipientId && Number.isInteger(Number(payload.recipientId)) && Number(payload.recipientId) !== userId
+        ? Number(payload.recipientId)
+        : null;
+
+    if (!content && !attachmentUrl) {
+      if (typeof ack === 'function') ack({ error: 'Message cannot be empty.' });
+      return;
+    }
+
+    const msg = db.createMessage({
+      senderId: userId,
+      recipientId,
+      content,
+      attachmentUrl,
+      attachmentName,
+      attachmentType,
+      replyToId: Number.isInteger(replyToId) ? replyToId : null,
+    });
+
+    const outMsg = payload.clientTempId
+      ? { ...msg, clientTempId: String(payload.clientTempId) }
+      : msg;
+
+    // Route 1-on-1 DMs only to the recipient (and sender's other sockets); broadcast Group Chat to everyone
+    if (recipientId) {
+      emitToOtherUser(userId, 'new_message', outMsg, recipientId);
+      const mySockets = onlineUserSockets.get(userId);
+      if (mySockets) {
+        for (const s of mySockets) {
+          if (s !== socket) s.emit('new_message', outMsg);
+        }
+      }
+    } else {
+      socket.broadcast.emit('new_message', outMsg);
+    }
+    adminNs.emit('new_message', formatMessageForAdmin(outMsg));
+    if (typeof ack === 'function') {
+      ack({ ok: true, message: outMsg });
+    } else {
+      socket.emit('new_message', outMsg);
+    }
+  });
+
+  socket.on('typing', ({ isTyping, recipientId } = {}) => {
+    const targetId =
+      recipientId && Number.isInteger(Number(recipientId)) ? Number(recipientId) : null;
+    const payload = {
+      userId,
+      isTyping: Boolean(isTyping),
+      recipientId: targetId,
+    };
+    if (targetId) {
+      emitToOtherUser(userId, 'partner_typing', payload, targetId);
+    } else {
+      socket.broadcast.emit('partner_typing', payload);
+    }
+  });
+
+  socket.on('mark_read', ({ peerId } = {}) => {
+    const targetPeer = peerId && Number.isInteger(Number(peerId)) ? Number(peerId) : null;
+    const changed = db.markMessagesReadBy(userId, targetPeer);
+    if (changed > 0) {
+      io.emit('messages_read', { readerId: userId, peerId: targetPeer });
+      adminNs.emit('messages_read', { readerId: userId, peerId: targetPeer });
+    }
+  });
+
+  function emitToOtherUser(senderId, event, data, targetUserId = null) {
+    let delivered = 0;
+    const target = targetUserId && Number.isInteger(Number(targetUserId)) ? Number(targetUserId) : null;
+    for (const [uid, sockets] of onlineUserSockets.entries()) {
+      if (uid === senderId) continue;
+      if (target !== null && uid !== target) continue;
+      for (const s of sockets) {
+        s.emit(event, data);
+        delivered += 1;
+      }
+    }
+    return delivered;
+  }
+
+  function logMissedCallMessage(callType, recipientId = null) {
+    const cleanType = callType === 'video' ? 'video' : 'audio';
+    const cleanRecipient =
+      recipientId && Number.isInteger(Number(recipientId)) && Number(recipientId) !== userId
+        ? Number(recipientId)
+        : null;
+    const msg = db.createMessage({
+      senderId: userId,
+      recipientId: cleanRecipient,
+      content: cleanType === 'video' ? 'Missed video call' : 'Missed voice call',
+      attachmentUrl: null,
+      attachmentName: null,
+      attachmentType: cleanType === 'video' ? 'call/missed-video' : 'call/missed-audio',
+      replyToId: null,
+    });
+    if (cleanRecipient) {
+      emitToOtherUser(userId, 'new_message', msg, cleanRecipient);
+      const mySockets = onlineUserSockets.get(userId);
+      if (mySockets) {
+        for (const s of mySockets) {
+          s.emit('new_message', msg);
+        }
+      }
+    } else {
+      io.emit('new_message', msg);
+    }
+    adminNs.emit('new_message', formatMessageForAdmin(msg));
+    return msg;
+  }
+
+  // --- WebRTC Audio / Video Call Signaling ---
+  socket.on('call_missed', (payload = {}, ack) => {
+    const freshUser = db.getUserById(userId);
+    if (!freshUser || !freshUser.is_active) {
+      if (typeof ack === 'function') ack({ error: 'Account disabled.' });
+      return;
+    }
+    const settings = db.getSettings();
+    if (settings.chatLocked) {
+      if (typeof ack === 'function') ack({ error: 'Chat is currently locked by admin.' });
+      return;
+    }
+    const callType = payload.callType === 'video' ? 'video' : 'audio';
+    const recipientId = payload.recipientId ? Number(payload.recipientId) : null;
+    const msg = logMissedCallMessage(callType, recipientId);
+    if (typeof ack === 'function') ack({ ok: true, message: msg });
+  });
+
+  socket.on('call_offer', (payload = {}, ack) => {
+    const freshUser = db.getUserById(userId);
+    if (!freshUser || !freshUser.is_active) {
+      if (typeof ack === 'function') ack({ error: 'Account disabled.' });
+      return;
+    }
+    const settings = db.getSettings();
+    if (settings.chatLocked) {
+      if (typeof ack === 'function') ack({ error: 'Chat is currently locked by admin.' });
+      return;
+    }
+    const callType = payload.callType === 'video' ? 'video' : 'audio';
+    const targetUserId = payload.targetUserId ? Number(payload.targetUserId) : null;
+    const recipientId = payload.recipientId ? Number(payload.recipientId) : null;
+    const delivered = emitToOtherUser(
+      userId,
+      'call_offer',
+      {
+        fromUserId: userId,
+        callType,
+        offer: payload.offer,
+      },
+      targetUserId
+    );
+    if (delivered === 0) {
+      const msg = logMissedCallMessage(callType, recipientId);
+      if (typeof ack === 'function') ack({ ok: false, missed: true, message: msg });
+      return;
+    }
+    if (typeof ack === 'function') ack({ ok: true });
+  });
+
+  socket.on('call_answer', (payload = {}) => {
+    emitToOtherUser(
+      userId,
+      'call_answer',
+      {
+        fromUserId: userId,
+        answer: payload.answer,
+      },
+      payload.targetUserId
+    );
+  });
+
+  socket.on('call_ice_candidate', (payload = {}) => {
+    if (!payload.candidate) return;
+    emitToOtherUser(
+      userId,
+      'call_ice_candidate',
+      {
+        fromUserId: userId,
+        candidate: payload.candidate,
+      },
+      payload.targetUserId
+    );
+  });
+
+  socket.on('call_renegotiate', (payload = {}) => {
+    if (!payload.offer) return;
+    emitToOtherUser(
+      userId,
+      'call_renegotiate',
+      {
+        fromUserId: userId,
+        offer: payload.offer,
+        iceRestart: Boolean(payload.iceRestart),
+      },
+      payload.targetUserId
+    );
+  });
+
+  socket.on('call_renegotiate_answer', (payload = {}) => {
+    if (!payload.answer) return;
+    emitToOtherUser(
+      userId,
+      'call_renegotiate_answer',
+      {
+        fromUserId: userId,
+        answer: payload.answer,
+      },
+      payload.targetUserId
+    );
+  });
+
+  socket.on('call_decline', (payload = {}) => {
+    emitToOtherUser(
+      userId,
+      'call_decline',
+      {
+        fromUserId: userId,
+        reason: String(payload.reason || 'Call declined').slice(0, 120),
+      },
+      payload.targetUserId
+    );
+  });
+
+  socket.on('call_end', (payload = {}) => {
+    emitToOtherUser(
+      userId,
+      'call_end',
+      {
+        fromUserId: userId,
+        reason: String(payload.reason || 'Call ended').slice(0, 120),
+      },
+      payload.targetUserId
+    );
+  });
+
+  socket.on('disconnect', () => {
+    const set = onlineUserSockets.get(userId);
+    if (set) {
+      set.delete(socket);
+      if (set.size === 0) {
+        onlineUserSockets.delete(userId);
+        // Wait 8 seconds before ending an active call so brief Wi-Fi/tab blips recover seamlessly
+        if (disconnectCallTimers.has(userId)) {
+          clearTimeout(disconnectCallTimers.get(userId));
+        }
+        const timer = setTimeout(() => {
+          disconnectCallTimers.delete(userId);
+          if (!isUserOnline(userId)) {
+            emitToOtherUser(userId, 'call_end', { fromUserId: userId, reason: 'User disconnected' });
+          }
+        }, 8000);
+        disconnectCallTimers.set(userId, timer);
+      }
+    }
+    db.updateUserLastSeen(userId);
+    broadcastPresence();
+  });
+});
+
+// ==========================================
+// SOCKET.IO: ADMIN NAMESPACE (/admin)
+// ==========================================
+const adminNs = io.of('/admin');
+
+adminNs.use((socket, next) => {
+  const cookies = auth.parseCookies(socket.handshake.headers.cookie);
+  const admin = auth.verifyAdminToken(cookies[auth.ADMIN_COOKIE]);
+  if (!admin) {
+    return next(new Error('Admin unauthorized'));
+  }
+  socket.admin = admin;
+  next();
+});
+
+adminNs.on('connection', (socket) => {
+  socket.emit('presence_update', { users: db.getUsers().map(safeAdminUser) });
+});
+
+function getLanIps() {
+  const nets = os.networkInterfaces();
+  const ips = [];
+  for (const list of Object.values(nets)) {
+    for (const net of list || []) {
+      if (net.family === 'IPv4' && !net.internal) {
+        ips.push(net.address);
+      }
+    }
+  }
+  return ips;
+}
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Private Duo Chat running locally: http://localhost:${PORT}`);
+  for (const ip of getLanIps()) {
+    console.log(`Phone / Wi-Fi link (HTTP):       http://${ip}:${PORT}`);
+    console.log(`Phone / Wi-Fi Admin portal:      http://${ip}:${PORT}/admin`);
+  }
+});
+
+if (fs.existsSync(PFX_PATH)) {
+  try {
+    const httpsServer = https.createServer(
+      {
+        pfx: fs.readFileSync(PFX_PATH),
+        passphrase: process.env.HTTPS_PASSPHRASE || 'duochat',
+      },
+      app
+    );
+    io.attach(httpsServer);
+    httpsServer.listen(HTTPS_PORT, '0.0.0.0', () => {
+      console.log(`HTTPS (for Mobile Calls):        https://localhost:${HTTPS_PORT}`);
+      for (const ip of getLanIps()) {
+        console.log(`Phone / Wi-Fi link (HTTPS):      https://${ip}:${HTTPS_PORT}`);
+      }
+    });
+  } catch (err) {
+    console.warn('Could not start HTTPS server:', err.message);
+  }
+}

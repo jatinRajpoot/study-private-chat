@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Admin Portal — Private Duo Chat</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- ADMIN LOGIN -->
+  <div id="adminLoginView" class="auth-wrapper">
+    <div class="auth-card">
+      <div class="brand-badge">Administrator Access</div>
+      <h1>Admin Portal</h1>
+      <p class="subtitle">Manage chat users, monitor group &amp; 1-on-1 chats live, and control access.</p>
+
+      <div id="adminLoginAlert" class="alert alert-error hidden"></div>
+
+      <form id="adminLoginForm">
+        <div class="field">
+          <label for="adminUsername">Admin Username</label>
+          <input id="adminUsername" type="text" autocomplete="username" placeholder="admin" required />
+        </div>
+        <div class="field">
+          <label for="adminPassword">Admin Password</label>
+          <input id="adminPassword" type="password" autocomplete="current-password" placeholder="Enter admin password" required />
+        </div>
+        <button id="adminLoginBtn" type="submit" class="btn btn-primary btn-block">Sign In as Admin</button>
+      </form>
+
+      <div class="auth-footer">
+        <a href="/">← Back to User Chat Login</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- ADMIN DASHBOARD -->
+  <div id="adminDashboard" class="admin-shell hidden">
+    <header class="admin-topbar">
+      <div>
+        <h1>Admin Control Center</h1>
+        <div id="adminStatusLine" class="partner-sub">Full access to users, live chat, and security controls</div>
+      </div>
+      <div class="header-actions">
+        <a href="/" class="btn btn-outline btn-sm" target="_blank">Open Chat Login ↗</a>
+        <button id="adminLogoutBtn" class="btn btn-danger btn-sm">Logout</button>
+      </div>
+    </header>
+
+    <div id="globalNotice" class="alert alert-info hidden"></div>
+
+    <nav class="tabs">
+      <button class="tab-btn active" data-tab="users">Users (<span id="userCountBadge">0</span>)</button>
+      <button class="tab-btn" data-tab="chat">Live Chat Monitor (<span id="msgCountBadge">0</span>)</button>
+      <button class="tab-btn" data-tab="settings">Controls &amp; Security</button>
+      <button class="tab-btn" data-tab="logs">Activity Logs</button>
+    </nav>
+
+    <!-- TAB: USERS -->
+    <section id="tab-users" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h2>Authorized Chat Users</h2>
+            <span id="slotsPill" class="pill pill-green">0 Users</span>
+          </div>
+          <div id="usersList"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 id="createCardTitle">Add New Chat User</h2>
+            <span class="pill pill-green">Group &amp; 1-on-1</span>
+          </div>
+          <div id="createUserAlert" class="alert alert-error hidden"></div>
+
+          <!-- PAIR CREATION FORM (quick start when 0 users exist) -->
+          <form id="createPairForm">
+            <div class="user-card" style="margin-bottom: 12px;">
+              <div style="font-size:12px;font-weight:700;color:#a5b4fc;margin-bottom:10px;">PERSON 1</div>
+              <div class="field">
+                <label for="pairName1">Name</label>
+                <input id="pairName1" type="text" placeholder="e.g. Person 1" required />
+              </div>
+              <div class="field" style="margin-bottom:0;">
+                <label for="pairCode1">4-Digit Code</label>
+                <div class="input-row">
+                  <input id="pairCode1" type="tel" inputmode="numeric" maxlength="4" pattern="\d{4}" placeholder="e.g. 1234" required />
+                  <button type="button" id="genPairCode1Btn" class="btn btn-outline btn-sm">🎲</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="user-card" style="margin-bottom: 14px;">
+              <div style="font-size:12px;font-weight:700;color:#a5b4fc;margin-bottom:10px;">PERSON 2</div>
+              <div class="field">
+                <label for="pairName2">Name</label>
+                <input id="pairName2" type="text" placeholder="e.g. Person 2" required />
+              </div>
+              <div class="field" style="margin-bottom:0;">
+                <label for="pairCode2">4-Digit Code</label>
+                <div class="input-row">
+                  <input id="pairCode2" type="tel" inputmode="numeric" maxlength="4" pattern="\d{4}" placeholder="e.g. 5678" required />
+                  <button type="button" id="genPairCode2Btn" class="btn btn-outline btn-sm">🎲</button>
+                </div>
+              </div>
+            </div>
+
+            <div style="display:flex;gap:8px;margin-bottom:10px;">
+              <button type="button" id="genBothCodesBtn" class="btn btn-outline btn-block">🎲 Generate Both Codes</button>
+            </div>
+            <button id="createPairBtn" type="submit" class="btn btn-primary btn-block">Create First 2 Users</button>
+          </form>
+
+          <!-- ADD USER FORM (always available once >= 1 user exists) -->
+          <form id="createUserForm" class="hidden">
+            <div class="field">
+              <label for="newDisplayName">User Name</label>
+              <input id="newDisplayName" type="text" placeholder="e.g. Alex" required />
+            </div>
+            <div class="field">
+              <label for="newAccessCode">4-Digit Code</label>
+              <div class="input-row">
+                <input id="newAccessCode" type="tel" inputmode="numeric" maxlength="4" pattern="\d{4}" placeholder="e.g. 5678" required />
+                <button type="button" id="genCreateCodeBtn" class="btn btn-outline btn-sm">🎲 Generate</button>
+              </div>
+            </div>
+            <button id="createUserBtn" type="submit" class="btn btn-primary btn-block">+ Create User</button>
+          </form>
+
+          <!-- COPY ALL CODES BOX (shown when >= 2 users exist) -->
+          <div id="pairReadyBox" class="hidden" style="margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border);">
+            <div id="pairReadySummary" style="margin-bottom: 12px;"></div>
+            <button type="button" id="copyBothCodesBtn" class="btn btn-outline btn-block">Copy All Codes</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: LIVE CHAT MONITOR -->
+    <section id="tab-chat" class="tab-panel hidden">
+      <div class="card">
+        <div class="card-header">
+          <h2>Live Conversation Monitor</h2>
+          <div class="header-actions">
+            <input id="chatSearch" type="text" placeholder="Search messages..." style="padding:7px 11px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:13px;" />
+            <button id="quickLockBtn" class="btn btn-outline btn-sm">Lock Chat</button>
+            <a href="/api/admin/messages/export?format=txt" class="btn btn-outline btn-sm">Export TXT</a>
+            <a href="/api/admin/messages/export?format=json" class="btn btn-outline btn-sm">Export JSON</a>
+            <button id="clearChatBtn" class="btn btn-danger btn-sm">Clear All Chat</button>
+          </div>
+        </div>
+        <div id="adminMessagesList" class="admin-messages"></div>
+      </div>
+    </section>
+
+    <!-- TAB: CONTROLS & SECURITY -->
+    <section id="tab-settings" class="tab-panel hidden">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h2>Chat Room Controls</h2>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <strong>Lock Chat</strong>
+              <div class="partner-sub">Freeze messaging for both users immediately</div>
+            </div>
+            <button id="toggleLockBtn" class="btn btn-outline btn-sm">Off</button>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <strong>Allow File &amp; Image Uploads</strong>
+              <div class="partner-sub">Enable or block attachments in chat</div>
+            </div>
+            <button id="toggleUploadsBtn" class="btn btn-outline btn-sm">On</button>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <strong>Privacy Shield (Anti-Capture &amp; Blur)</strong>
+              <div class="partner-sub">Auto-blur on tab switch, block copy/print/screen-share API &amp; log alerts</div>
+            </div>
+            <button id="toggleShieldBtn" class="btn btn-primary btn-sm">Enabled</button>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <strong>Live App Auto-Update (OTA)</strong>
+              <div class="partner-sub">Updates push automatically when files change. Click to force-refresh all connected phones &amp; APKs now.</div>
+            </div>
+            <button id="pushUpdateBtn" type="button" class="btn btn-primary btn-sm">🚀 Push Update Now</button>
+          </div>
+
+          <form id="appTitleForm" style="margin-top: 16px;">
+            <div class="field">
+              <label for="appTitleInput">App Title</label>
+              <input id="appTitleInput" type="text" maxlength="60" required />
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">Save Title</button>
+          </form>
+
+          <hr style="border:0;border-top:1px solid var(--border);margin:20px 0;" />
+
+          <div class="card-header" style="margin-bottom: 10px;">
+            <h2>Special Code — Study Work</h2>
+            <span id="studyCodeStatusPill" class="pill pill-green">Active</span>
+          </div>
+          <p class="partner-sub" style="margin-bottom: 14px;">
+            Entering a user's 4-digit code opens <strong>Chatting</strong>. Entering this 2nd special code opens <strong>Study Work</strong> (tasks, notes &amp; focus timer).
+          </p>
+
+          <div id="studyCodeAlert" class="alert alert-error hidden"></div>
+
+          <div class="toggle-row">
+            <div>
+              <strong>Enable Study Work Code</strong>
+              <div class="partner-sub">Allow opening Study Work from the 4-digit code screen</div>
+            </div>
+            <button id="toggleStudyCodeBtn" type="button" class="btn btn-primary btn-sm">Enabled</button>
+          </div>
+
+          <form id="studyCodeForm" style="margin-top: 14px;">
+            <div class="field">
+              <label for="studyCodeInput">Study Work 4-Digit Code</label>
+              <div class="input-row">
+                <input id="studyCodeInput" type="tel" inputmode="numeric" maxlength="4" pattern="\d{4}" placeholder="e.g. 0000" required />
+                <button type="button" id="genStudyCodeBtn" class="btn btn-outline btn-sm">🎲</button>
+                <button type="button" id="copyStudyCodeBtn" class="btn btn-outline btn-sm">Copy</button>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">Save Study Code</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Change Admin Password</h2>
+          </div>
+          <div id="adminPwAlert" class="alert hidden"></div>
+          <form id="adminPwForm">
+            <div class="field">
+              <label for="currentAdminPw">Current Password</label>
+              <input id="currentAdminPw" type="password" required />
+            </div>
+            <div class="field">
+              <label for="newAdminPw">New Password (min 6 chars)</label>
+              <input id="newAdminPw" type="password" minlength="6" required />
+            </div>
+            <button type="submit" class="btn btn-primary">Update Admin Password</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: AUDIT LOGS -->
+    <section id="tab-logs" class="tab-panel hidden">
+      <div class="card">
+        <div class="card-header">
+          <h2>Activity &amp; Security Logs</h2>
+          <button id="refreshLogsBtn" class="btn btn-outline btn-sm">Refresh</button>
+        </div>
+        <div style="overflow-x:auto;">
+          <table class="audit-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Actor</th>
+                <th>Action</th>
+                <th>Details</th>
+                <th>IP</th>
+              </tr>
+            </thead>
+            <tbody id="auditLogsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- EDIT USER MODAL -->
+  <div id="editModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h2 style="margin-bottom: 14px;">Edit User &amp; 4-Digit Code</h2>
+      <div id="editUserAlert" class="alert alert-error hidden"></div>
+      <form id="editUserForm">
+        <input type="hidden" id="editUserDbId" />
+        <div class="field">
+          <label for="editDisplayName">Person Name</label>
+          <input id="editDisplayName" type="text" required />
+        </div>
+        <div class="field">
+          <label for="editAccessCode">4-Digit Code</label>
+          <div class="input-row">
+            <input id="editAccessCode" type="tel" inputmode="numeric" maxlength="4" pattern="\d{4}" required />
+            <button type="button" id="genEditCodeBtn" class="btn btn-outline btn-sm">🎲 Generate</button>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="closeEditModalBtn" class="btn btn-outline">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/updater.js"></script>
+  <script src="/admin.js"></script>
+</body>
+</html>
