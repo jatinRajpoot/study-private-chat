@@ -2115,9 +2115,9 @@
   }
 
   // ==========================================
-  // AUTO-LOGOUT AFTER 30s IN BACKGROUND / RECENTS
+  // AUTO-LOGOUT AFTER 6s IN BACKGROUND / RECENTS
   // ==========================================
-  const BG_LOGOUT_MS = 30 * 1000;
+  const BG_LOGOUT_MS = 6 * 1000;
   const BG_HIDDEN_AT_KEY = 'chat_bg_hidden_at_v1';
   let bgHiddenAt = 0;
   let bgLogoutTimer = null;
