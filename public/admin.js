@@ -808,16 +808,8 @@
       ctx.stroke();
     }
 
-    // 4. Directional heading cone (from GPS heading or last trail segment)
-    let headingDeg = selected.heading;
-    if ((headingDeg == null || !Number.isFinite(headingDeg)) && screenPts.length >= 2) {
-      const prev = screenPts[screenPts.length - 2];
-      const curr = screenPts[screenPts.length - 1];
-      if (Math.hypot(curr.x - prev.x, curr.y - prev.y) > 4) {
-        const rad = Math.atan2(curr.y - prev.y, curr.x - prev.x);
-        headingDeg = ((rad * 180) / Math.PI + 90 + 360) % 360;
-      }
-    }
+    // 3. Directional heading cone (from GPS heading)
+    const headingDeg = selected.heading;
     if (headingDeg != null && Number.isFinite(headingDeg)) {
       const rad = ((headingDeg - 90) * Math.PI) / 180;
       ctx.save();
@@ -832,9 +824,10 @@
       ctx.restore();
     }
 
-    // 5. Animated pulsing live pin
+    // 4. Animated pulsing live pin
+    const isLiveNow = (selected.online && selected.status === 'active') || isBackgroundLive(selected);
     const pulse = (Math.sin(Date.now() / 360) + 1) / 2;
-    if (selected.online && selected.status === 'active') {
+    if (isLiveNow) {
       ctx.fillStyle = `rgba(16, 185, 129, ${(0.35 - pulse * 0.25).toFixed(2)})`;
       ctx.beginPath();
       ctx.arc(curPt.x, curPt.y, 12 + pulse * 14, 0, Math.PI * 2);
@@ -846,7 +839,7 @@
     ctx.arc(curPt.x, curPt.y, 9, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = selected.online ? '#10b981' : '#f59e0b';
+    ctx.fillStyle = isLiveNow ? '#10b981' : '#f59e0b';
     ctx.beginPath();
     ctx.arc(curPt.x, curPt.y, 6.2, 0, Math.PI * 2);
     ctx.fill();
@@ -1382,22 +1375,27 @@
   adminLoginForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     adminLoginAlert.classList.add('hidden');
-    const res = await fetch('/api/admin/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username: adminUsername.value.trim(),
-        password: adminPassword.value,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      adminLoginAlert.textContent = data.error || 'Login failed.';
+    try {
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: adminUsername.value.trim(),
+          password: adminPassword.value,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        adminLoginAlert.textContent = data.error || `Login failed (${res.status}).`;
+        adminLoginAlert.classList.remove('hidden');
+        return;
+      }
+      adminPassword.value = '';
+      await enterDashboard();
+    } catch (err) {
+      adminLoginAlert.textContent = 'Could not sign in right now. Please try again.';
       adminLoginAlert.classList.remove('hidden');
-      return;
     }
-    adminPassword.value = '';
-    enterDashboard();
   });
 
   // Admin logout
@@ -1845,7 +1843,7 @@
 
   // Re-evaluate Background Live GPS freshness every 15s
   setInterval(() => {
-    if (Array.isArray(state.locations) && state.locations.length > 0 && !dashboardView.classList.contains('hidden')) {
+    if (Array.isArray(state.locations) && state.locations.length > 0 && adminDashboard && !adminDashboard.classList.contains('hidden')) {
       renderLocations();
     }
   }, 15000);
