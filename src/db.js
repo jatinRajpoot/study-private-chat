@@ -13,6 +13,20 @@ const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA foreign_keys = ON;');
 db.exec('PRAGMA journal_mode = WAL;');
 
+let writeListener = null;
+function onWrite(fn) {
+  writeListener = typeof fn === 'function' ? fn : null;
+}
+function notifyWrite(immediate = false) {
+  if (writeListener) {
+    try {
+      writeListener(Boolean(immediate));
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS admins (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -234,6 +248,7 @@ function setSetting(key, value) {
   db.prepare(
     'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
   ).run(key, String(value));
+  notifyWrite(true);
 }
 
 // --- Audit Logs ---
@@ -263,6 +278,7 @@ function updateAdminPassword(adminId, newPassword) {
   db.prepare(
     "UPDATE admins SET password_hash = ?, token_version = token_version + 1, updated_at = datetime('now') WHERE id = ?"
   ).run(hash, adminId);
+  notifyWrite(true);
   return getAdminById(adminId);
 }
 
@@ -400,6 +416,7 @@ function createUserPair(user1, user2) {
     const r1 = stmt.run(slug1, name1, code1, pairId, '');
     const r2 = stmt.run(slug2, name2, code2, pairId, '');
     db.exec('COMMIT');
+    notifyWrite(true);
     return [getUserById(r1.lastInsertRowid), getUserById(r2.lastInsertRowid)];
   } catch (err) {
     db.exec('ROLLBACK');
@@ -429,6 +446,7 @@ function deleteUserPair(pairId) {
     db.prepare('DELETE FROM messages WHERE pair_id = ?').run(numericPairId);
     db.prepare('DELETE FROM users WHERE pair_id = ?').run(numericPairId);
     db.exec('COMMIT');
+    notifyWrite(true);
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
@@ -491,6 +509,7 @@ function updateUser(id, { displayName, accessCode, isActive }) {
      WHERE id = ?`
   ).run(nextDisplayName, nextCode, nextActive, nextTokenVersion, id);
 
+  notifyWrite(true);
   return getUserById(id);
 }
 
@@ -504,6 +523,7 @@ function revokeUserSessions(id) {
   db.prepare(
     "UPDATE users SET token_version = token_version + 1, updated_at = datetime('now') WHERE id = ?"
   ).run(id);
+  notifyWrite(false);
   return getUserById(id);
 }
 
@@ -515,6 +535,7 @@ function deleteUser(id) {
     throw err;
   }
   db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  notifyWrite(true);
   return existing;
 }
 
@@ -545,6 +566,7 @@ function createMessage({
     )
     .run(senderId, resolvedPairId ?? null, recipientId ?? null, content, attachmentUrl, attachmentName, attachmentType, replyToId);
 
+  notifyWrite(false);
   return getMessageById(result.lastInsertRowid);
 }
 
@@ -724,6 +746,7 @@ function deleteMessage(id) {
   const msg = getMessageById(id);
   if (!msg) return null;
   db.prepare('DELETE FROM messages WHERE id = ?').run(id);
+  notifyWrite(false);
   return msg;
 }
 
@@ -732,7 +755,127 @@ function clearAllMessages() {
     .prepare('SELECT attachment_url FROM messages WHERE attachment_url IS NOT NULL')
     .all();
   const result = db.prepare('DELETE FROM messages').run();
+  notifyWrite(true);
   return { deletedCount: result.changes, attachments };
+}
+
+// --- Full JSON Backup & Restore (Pairs, Settings, Messages) ---
+function exportBackupData() {
+  const users = db
+    .prepare(
+      'SELECT id, user_id, display_name, access_code, pair_id, is_active, last_seen_at, created_at, updated_at FROM users ORDER BY pair_id ASC, id ASC'
+    )
+    .all();
+  const settingsRows = db.prepare('SELECT key, value FROM settings ORDER BY key ASC').all();
+  const messages = db
+    .prepare(
+      'SELECT id, sender_id, pair_id, recipient_id, content, attachment_url, attachment_name, attachment_type, reply_to_id, is_read, read_at, deleted_for_everyone, deleted_for_everyone_at, deleted_for_users, created_at FROM messages ORDER BY id ASC'
+    )
+    .all();
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    users,
+    settings: settingsRows,
+    messages,
+  };
+}
+
+function importBackupData(payload) {
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.users)) {
+    const err = new Error('Invalid backup file format.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  db.exec('BEGIN');
+  try {
+    let importedUsers = 0;
+    let importedMessages = 0;
+    const oldToNewUserId = new Map();
+
+    // Clear existing users & messages before clean restore
+    db.prepare('DELETE FROM messages').run();
+    db.prepare('DELETE FROM users').run();
+
+    const insertUser = db.prepare(
+      `INSERT INTO users (user_id, display_name, access_code, pair_id, password_hash, is_active, last_seen_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, '', ?, ?, COALESCE(?, datetime('now')), COALESCE(?, datetime('now')))`
+    );
+
+    for (const u of payload.users) {
+      const code = String(u.access_code || u.accessCode || '').trim();
+      const displayName = String(u.display_name || u.displayName || '').trim();
+      if (!isValidCode(code) || !displayName) continue;
+      const slug =
+        String(u.user_id || '').trim() ||
+        `${displayName.toLowerCase().replace(/[^a-z0-9]+/g, '') || 'user'}_${code}`;
+      const pairId = Number.isInteger(Number(u.pair_id ?? u.pairId)) ? Number(u.pair_id ?? u.pairId) : 1;
+      const isActive = u.is_active === 0 || u.isActive === false ? 0 : 1;
+      const res = insertUser.run(
+        slug,
+        displayName,
+        code,
+        pairId,
+        isActive,
+        u.last_seen_at || null,
+        u.created_at || null,
+        u.updated_at || null
+      );
+      if (u.id != null) {
+        oldToNewUserId.set(Number(u.id), Number(res.lastInsertRowid));
+      }
+      importedUsers += 1;
+    }
+
+    if (Array.isArray(payload.settings)) {
+      const upsertSetting = db.prepare(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+      );
+      for (const s of payload.settings) {
+        if (s && s.key) {
+          upsertSetting.run(String(s.key), String(s.value ?? ''));
+        }
+      }
+    }
+
+    if (Array.isArray(payload.messages)) {
+      const insertMsg = db.prepare(
+        `INSERT INTO messages (sender_id, pair_id, recipient_id, content, attachment_url, attachment_name, attachment_type, reply_to_id, is_read, read_at, deleted_for_everyone, deleted_for_everyone_at, deleted_for_users, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))`
+      );
+      for (const m of payload.messages) {
+        const mappedSender = oldToNewUserId.get(Number(m.sender_id));
+        if (!mappedSender) continue;
+        const mappedRecipient =
+          m.recipient_id != null ? oldToNewUserId.get(Number(m.recipient_id)) || null : null;
+        insertMsg.run(
+          mappedSender,
+          m.pair_id ?? null,
+          mappedRecipient,
+          String(m.content || ''),
+          m.attachment_url || null,
+          m.attachment_name || null,
+          m.attachment_type || null,
+          null,
+          m.is_read ? 1 : 0,
+          m.read_at || null,
+          m.deleted_for_everyone ? 1 : 0,
+          m.deleted_for_everyone_at || null,
+          typeof m.deleted_for_users === 'string' ? m.deleted_for_users : '[]',
+          m.created_at || null
+        );
+        importedMessages += 1;
+      }
+    }
+
+    db.exec('COMMIT');
+    notifyWrite(true);
+    return { importedUsers, importedMessages };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
 
 // --- Study Work (Tasks & Notes) ---
@@ -812,7 +955,11 @@ function deleteStudyNote(id) {
 
 module.exports = {
   MAX_USERS,
+  DB_PATH,
   db,
+  onWrite,
+  exportBackupData,
+  importBackupData,
   isValidCode,
   generateUniqueCode,
   getSettings,

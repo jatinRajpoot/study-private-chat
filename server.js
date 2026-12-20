@@ -12,13 +12,23 @@ const bcrypt = require('bcryptjs');
 const multer = require('multer');
 const { Server } = require('socket.io');
 
-const db = require('./src/db');
-const auth = require('./src/auth');
+const cloudSync = require('./src/cloudSync');
 const studyAi = require('./src/studyAi');
 
 const PORT = Number(process.env.PORT) || 3000;
 const HTTPS_PORT = Number(process.env.HTTPS_PORT) || 3443;
-console.log(`Booting Study & Private Chat server (Node ${process.version}, PORT ${PORT})...`);
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const DB_PATH = path.join(DATA_DIR, 'chat.db');
+
+async function startServer() {
+  console.log(`Booting Study & Private Chat server (Node ${process.version}, PORT ${PORT})...`);
+  await cloudSync.restoreDatabaseIfAvailable(DB_PATH);
+
+  const db = require('./src/db');
+  const auth = require('./src/auth');
+  cloudSync.attachDatabase(db.DB_PATH, db.db);
+  db.onWrite((immediate) => cloudSync.scheduleSync(immediate));
+
 const PFX_PATH = path.join(__dirname, 'data', 'server.pfx');
 const UPLOADS_DIR = path.join(__dirname, 'uploads');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -55,7 +65,7 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '10mb' }));
 app.use(cookieParser());
 
 const ICON_PRESET_SVGS = {
@@ -855,7 +865,54 @@ app.get('/api/admin/overview', auth.requireAdmin, (_req, res) => {
     messages,
     settings,
     auditLogs,
+    cloudSync: cloudSync.getStatus(),
   });
+});
+
+// Download full JSON backup (users/pairs, settings, messages)
+app.get('/api/admin/backup', auth.requireAdmin, (req, res) => {
+  const backup = db.exportBackupData();
+  db.addAuditLog(
+    'admin',
+    req.admin.username,
+    'BACKUP_EXPORTED',
+    `Exported backup (${backup.users.length} users, ${backup.messages.length} messages)`,
+    getClientIp(req)
+  );
+  adminNs.emit('audit_updated');
+  const stamp = new Date().toISOString().slice(0, 10);
+  res.setHeader('Content-Disposition', `attachment; filename="chat-backup-${stamp}.json"`);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.send(JSON.stringify(backup, null, 2));
+});
+
+// Restore full JSON backup (users/pairs, settings, messages)
+app.post('/api/admin/backup/restore', auth.requireAdmin, async (req, res) => {
+  try {
+    const result = db.importBackupData(req.body);
+    await cloudSync.flushNow();
+    db.addAuditLog(
+      'admin',
+      req.admin.username,
+      'BACKUP_RESTORED',
+      `Restored ${result.importedUsers} users and ${result.importedMessages} messages from backup`,
+      getClientIp(req)
+    );
+    broadcastPresence();
+    io.emit('messages_sync_required');
+    adminNs.emit('messages_sync_required');
+    adminNs.emit('settings_updated', db.getSettings());
+    adminNs.emit('audit_updated');
+    res.json({ ok: true, ...result, cloudSync: cloudSync.getStatus() });
+  } catch (err) {
+    res.status(err.statusCode || 400).json({ error: err.message || 'Failed to restore backup.' });
+  }
+});
+
+// Manual cloud DB sync trigger
+app.post('/api/admin/cloud-sync', auth.requireAdmin, async (_req, res) => {
+  const ok = await cloudSync.flushNow();
+  res.json({ ok, cloudSync: cloudSync.getStatus() });
 });
 
 // Create a new connected pair of users with their 4-digit codes
@@ -1507,3 +1564,26 @@ if (fs.existsSync(PFX_PATH)) {
     console.warn('Could not start HTTPS server:', err.message);
   }
 }
+
+let shuttingDown = false;
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Server] Received ${signal}, flushing cloud database backup before exit...`);
+  try {
+    await cloudSync.close();
+  } catch {
+    // ignore
+  }
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+}
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

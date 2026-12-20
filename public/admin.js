@@ -61,6 +61,13 @@
   const currentAdminPw = document.getElementById('currentAdminPw');
   const newAdminPw = document.getElementById('newAdminPw');
 
+  const cloudSyncPill = document.getElementById('cloudSyncPill');
+  const cloudSyncInfo = document.getElementById('cloudSyncInfo');
+  const cloudSyncNowBtn = document.getElementById('cloudSyncNowBtn');
+  const restoreBackupBtn = document.getElementById('restoreBackupBtn');
+  const restoreBackupInput = document.getElementById('restoreBackupInput');
+  const backupAlert = document.getElementById('backupAlert');
+
   const auditLogsBody = document.getElementById('auditLogsBody');
   const refreshLogsBtn = document.getElementById('refreshLogsBtn');
 
@@ -487,6 +494,31 @@
     studyCodeStatusPill.textContent = studyEnabled ? `Active (${state.settings.studyCode || '0000'})` : 'Disabled';
     studyCodeStatusPill.className = `pill ${studyEnabled ? 'pill-green' : 'pill-gray'}`;
     studyCodeInput.value = state.settings.studyCode || '0000';
+
+    if (cloudSyncPill && cloudSyncInfo) {
+      const cs = state.cloudSync || {};
+      if (cs.enabled && cs.connected) {
+        cloudSyncPill.textContent = 'Cloud DB Connected';
+        cloudSyncPill.className = 'pill pill-green';
+        cloudSyncInfo.textContent = cs.lastSyncedAt
+          ? `Auto-saved to PostgreSQL cloud database. Last synced: ${formatDateTime(cs.lastSyncedAt)}`
+          : 'Connected to PostgreSQL cloud database. All pairs & chats persist across deploys.';
+        cloudSyncNowBtn?.classList.remove('hidden');
+      } else if (cs.enabled) {
+        cloudSyncPill.textContent = 'Cloud DB Error';
+        cloudSyncPill.className = 'pill pill-red';
+        cloudSyncInfo.textContent = cs.lastSyncError
+          ? `Cloud DB connection error: ${cs.lastSyncError}`
+          : 'Cloud DB configured but could not connect. Check DATABASE_URL.';
+        cloudSyncNowBtn?.classList.remove('hidden');
+      } else {
+        cloudSyncPill.textContent = 'Local Only';
+        cloudSyncPill.className = 'pill pill-amber';
+        cloudSyncInfo.innerHTML =
+          'Set <code>DATABASE_URL</code> (free Neon or Supabase PostgreSQL) on Render Environment Variables so user pairs &amp; chats never reset on deploy.';
+        cloudSyncNowBtn?.classList.add('hidden');
+      }
+    }
   }
 
   function renderLogs() {
@@ -903,6 +935,72 @@
   });
 
   refreshLogsBtn.addEventListener('click', refreshLogs);
+
+  if (cloudSyncNowBtn) {
+    cloudSyncNowBtn.addEventListener('click', async () => {
+      cloudSyncNowBtn.disabled = true;
+      cloudSyncNowBtn.textContent = 'Syncing...';
+      try {
+        const res = await fetch('/api/admin/cloud-sync', { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (data.cloudSync) {
+          state.cloudSync = data.cloudSync;
+          renderSettings();
+        }
+        showNotice(data.ok ? 'Synced database to cloud successfully!' : 'Cloud sync failed. Check DATABASE_URL.');
+      } finally {
+        cloudSyncNowBtn.disabled = false;
+        cloudSyncNowBtn.textContent = '☁️ Sync to Cloud Now';
+      }
+    });
+  }
+
+  if (restoreBackupBtn && restoreBackupInput) {
+    restoreBackupBtn.addEventListener('click', () => {
+      backupAlert?.classList.add('hidden');
+      restoreBackupInput.value = '';
+      restoreBackupInput.click();
+    });
+
+    restoreBackupInput.addEventListener('change', async () => {
+      const file = restoreBackupInput.files?.[0];
+      if (!file) return;
+      if (!confirm('Restore backup? This will replace current user pairs and messages with the backup file.')) {
+        return;
+      }
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        const res = await fetch('/api/admin/backup/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(parsed),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (backupAlert) {
+            backupAlert.className = 'alert alert-error';
+            backupAlert.textContent = data.error || 'Failed to restore backup.';
+            backupAlert.classList.remove('hidden');
+          }
+          return;
+        }
+        if (backupAlert) {
+          backupAlert.className = 'alert alert-info';
+          backupAlert.textContent = `Restored ${data.importedUsers} user(s) and ${data.importedMessages} message(s)!`;
+          backupAlert.classList.remove('hidden');
+        }
+        showNotice(`Backup restored: ${data.importedUsers} users, ${data.importedMessages} messages.`);
+        await loadOverview();
+      } catch {
+        if (backupAlert) {
+          backupAlert.className = 'alert alert-error';
+          backupAlert.textContent = 'Invalid JSON backup file.';
+          backupAlert.classList.remove('hidden');
+        }
+      }
+    });
+  }
 
   // Check existing admin session
   (async function init() {

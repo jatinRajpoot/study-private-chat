@@ -327,6 +327,23 @@
             </div>
             <button type="submit" class="btn btn-primary">Update Admin Password</button>
           </form>
+
+          <hr style="border:0;border-top:1px solid var(--border);margin:22px 0;" />
+
+          <div class="card-header" style="margin-bottom: 10px;">
+            <h2>Permanent Cloud DB &amp; Backup</h2>
+            <span id="cloudSyncPill" class="pill pill-gray">Checking...</span>
+          </div>
+          <p id="cloudSyncInfo" class="partner-sub" style="margin-bottom: 14px;">
+            Set <code>DATABASE_URL</code> (free Neon or Supabase PostgreSQL) on Render so user pairs &amp; chats never reset on deploy.
+          </p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <button id="cloudSyncNowBtn" type="button" class="btn btn-outline btn-sm hidden">☁️ Sync to Cloud Now</button>
+            <a href="/api/admin/backup" class="btn btn-primary btn-sm">⬇️ Download Backup (.json)</a>
+            <button id="restoreBackupBtn" type="button" class="btn btn-outline btn-sm">⬆️ Restore Backup (.json)</button>
+            <input id="restoreBackupInput" type="file" accept="application/json,.json" class="hidden" />
+          </div>
+          <div id="backupAlert" class="alert hidden"></div>
         </div>
       </div>
     </section>
