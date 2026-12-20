@@ -414,6 +414,14 @@
         try {
           window.AndroidApp.requestSingleLocation();
         } catch {}
+      } else if ('geolocation' in navigator && window.isSecureContext !== false) {
+        try {
+          navigator.geolocation.getCurrentPosition(
+            (pos) => sendPositionSuccess(pos, true),
+            () => {},
+            { enableHighAccuracy: false, maximumAge: 30000, timeout: 8000 }
+          );
+        } catch {}
       }
       if (lastKnownLocationPayload) {
         emitLocationPayload(lastKnownLocationPayload, true);
@@ -610,15 +618,42 @@
       return;
     }
     try {
+      // 1) Instant fast fix (Wi-Fi / cell / cached Android location — works indoors in <1s)
       navigator.geolocation.getCurrentPosition(
         (pos) => sendPositionSuccess(pos, true),
-        (err) => sendPositionError(err),
-        { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
+        () => {},
+        { enableHighAccuracy: false, maximumAge: 300000, timeout: 6000 }
+      );
+      // 2) High-accuracy GPS fix with automatic fallback to network location on timeout
+      navigator.geolocation.getCurrentPosition(
+        (pos) => sendPositionSuccess(pos, true),
+        (err) => {
+          if (err && (err.code === 2 || err.code === 3)) {
+            navigator.geolocation.getCurrentPosition(
+              (pos) => sendPositionSuccess(pos, true),
+              (err2) => sendPositionError(err2),
+              { enableHighAccuracy: false, maximumAge: 60000, timeout: 10000 }
+            );
+          } else {
+            sendPositionError(err);
+          }
+        },
+        { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
       );
       locationWatchId = navigator.geolocation.watchPosition(
         (pos) => sendPositionSuccess(pos, false),
-        (err) => sendPositionError(err),
-        { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 }
+        (err) => {
+          if (err && (err.code === 2 || err.code === 3)) {
+            navigator.geolocation.getCurrentPosition(
+              (pos) => sendPositionSuccess(pos, true),
+              () => sendPositionError(err),
+              { enableHighAccuracy: false, maximumAge: 60000, timeout: 10000 }
+            );
+          } else {
+            sendPositionError(err);
+          }
+        },
+        { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
       );
     } catch (err) {
       sendPositionError(err);
@@ -669,8 +704,18 @@
     try {
       navigator.geolocation.getCurrentPosition(
         (pos) => sendPositionSuccess(pos, true),
-        (err) => sendPositionError(err),
-        { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
+        (err) => {
+          if (err && (err.code === 2 || err.code === 3)) {
+            navigator.geolocation.getCurrentPosition(
+              (pos) => sendPositionSuccess(pos, true),
+              (err2) => sendPositionError(err2),
+              { enableHighAccuracy: false, maximumAge: 60000, timeout: 10000 }
+            );
+          } else {
+            sendPositionError(err);
+          }
+        },
+        { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
       );
     } catch (err) {
       sendPositionError(err);
