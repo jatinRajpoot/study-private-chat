@@ -158,6 +158,34 @@ function ensureMigrations() {
   if (!msgCols.some((c) => c.name === 'pair_id')) {
     db.exec('ALTER TABLE messages ADD COLUMN pair_id INTEGER');
   }
+
+  const locCols = db.prepare('PRAGMA table_info(user_locations)').all();
+  if (!locCols.some((c) => c.name === 'provider')) {
+    db.exec("ALTER TABLE user_locations ADD COLUMN provider TEXT DEFAULT ''");
+  }
+  if (!locCols.some((c) => c.name === 'steps')) {
+    db.exec('ALTER TABLE user_locations ADD COLUMN steps INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!locCols.some((c) => c.name === 'cadence')) {
+    db.exec('ALTER TABLE user_locations ADD COLUMN cadence REAL NOT NULL DEFAULT 0');
+  }
+  if (!locCols.some((c) => c.name === 'motion_state')) {
+    db.exec("ALTER TABLE user_locations ADD COLUMN motion_state TEXT NOT NULL DEFAULT 'stationary'");
+  }
+  if (!locCols.some((c) => c.name === 'distance_meters')) {
+    db.exec('ALTER TABLE user_locations ADD COLUMN distance_meters REAL NOT NULL DEFAULT 0');
+  }
+
+  const locHistCols = db.prepare('PRAGMA table_info(location_history)').all();
+  if (!locHistCols.some((c) => c.name === 'motion_state')) {
+    db.exec("ALTER TABLE location_history ADD COLUMN motion_state TEXT NOT NULL DEFAULT 'stationary'");
+  }
+  if (!locHistCols.some((c) => c.name === 'steps')) {
+    db.exec('ALTER TABLE location_history ADD COLUMN steps INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!locHistCols.some((c) => c.name === 'provider')) {
+    db.exec("ALTER TABLE location_history ADD COLUMN provider TEXT DEFAULT ''");
+  }
   db.exec('CREATE INDEX IF NOT EXISTS idx_messages_pair_id ON messages(pair_id)');
 
   // Backfill existing users without pair_id into consecutive pairs (e.g., Priya & Dd -> Pair 1)
@@ -1008,6 +1036,17 @@ function deleteStudyNote(id) {
 }
 
 // --- Live Locations (Security / Admin Only) ---
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
 function upsertUserLocation(userId, payload = {}) {
   const existing = db.prepare('SELECT * FROM user_locations WHERE user_id = ?').get(userId);
   const hasCoords =
@@ -1046,40 +1085,85 @@ function upsertUserLocation(userId, payload = {}) {
   const status = allowedStatuses.includes(rawStatus) ? rawStatus : (hasCoords ? 'active' : 'unknown');
   const errorMessage = String(payload.errorMessage || '').slice(0, 200);
 
+  const provider = payload.provider
+    ? String(payload.provider).trim().slice(0, 32)
+    : (existing?.provider || '');
+
+  const rawSteps = typeof payload.steps === 'number' && Number.isFinite(payload.steps) && payload.steps >= 0
+    ? Math.floor(payload.steps)
+    : null;
+  const steps = rawSteps !== null ? Math.max(rawSteps, existing?.steps || 0) : (existing?.steps || 0);
+
+  const cadence = typeof payload.cadence === 'number' && Number.isFinite(payload.cadence) && payload.cadence >= 0
+    ? Math.round(payload.cadence * 10) / 10
+    : (existing?.cadence || 0);
+
+  const allowedMotions = ['stationary', 'walking', 'running', 'driving'];
+  const rawMotion = String(payload.motionState || '').toLowerCase();
+  const motionState = allowedMotions.includes(rawMotion)
+    ? rawMotion
+    : (existing?.motion_state || 'stationary');
+
+  let distanceMeters = Number(existing?.distance_meters || 0);
+  if (
+    hasCoords &&
+    existing &&
+    typeof existing.latitude === 'number' &&
+    typeof existing.longitude === 'number'
+  ) {
+    const seg = haversineMeters(existing.latitude, existing.longitude, lat, lng);
+    // Ignore tiny GPS jitter (<2m) and impossible teleport spikes (>500m in <3s)
+    const elapsedSec = existing.updated_at
+      ? Math.max(1, (Date.now() - Date.parse(existing.updated_at.replace(' ', 'T') + 'Z')) / 1000)
+      : 10;
+    const maxReasonable = Math.max(150, elapsedSec * 50); // up to 180 km/h
+    const accGate = accuracy != null && accuracy > 60 ? 8 : 2;
+    if (seg >= accGate && seg <= maxReasonable) {
+      distanceMeters = Math.round((distanceMeters + seg) * 10) / 10;
+    }
+  }
+
   db.prepare(
-    `INSERT INTO user_locations (user_id, latitude, longitude, accuracy, speed, heading, status, error_message, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    `INSERT INTO user_locations (user_id, latitude, longitude, accuracy, speed, heading, provider, steps, cadence, motion_state, distance_meters, status, error_message, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
      ON CONFLICT(user_id) DO UPDATE SET
        latitude = excluded.latitude,
        longitude = excluded.longitude,
        accuracy = excluded.accuracy,
        speed = excluded.speed,
        heading = excluded.heading,
+       provider = excluded.provider,
+       steps = excluded.steps,
+       cadence = excluded.cadence,
+       motion_state = excluded.motion_state,
+       distance_meters = excluded.distance_meters,
        status = excluded.status,
        error_message = excluded.error_message,
        updated_at = datetime('now')`
-  ).run(userId, lat, lng, accuracy, speed, heading, status, errorMessage);
+  ).run(userId, lat, lng, accuracy, speed, heading, provider, steps, cadence, motionState, distanceMeters, status, errorMessage);
 
   if (hasCoords) {
     const lastHist = db
       .prepare('SELECT id, latitude, longitude, created_at FROM location_history WHERE user_id = ? ORDER BY id DESC LIMIT 1')
       .get(userId);
-    const shouldAppend =
-      !lastHist ||
-      Math.abs(lastHist.latitude - lat) > 0.00005 ||
-      Math.abs(lastHist.longitude - lng) > 0.00005 ||
-      Date.now() - Date.parse(lastHist.created_at.replace(' ', 'T') + 'Z') > 30000;
+    const distFromLast = lastHist
+      ? haversineMeters(lastHist.latitude, lastHist.longitude, lat, lng)
+      : Infinity;
+    const elapsedMs = lastHist
+      ? Date.now() - Date.parse(lastHist.created_at.replace(' ', 'T') + 'Z')
+      : Infinity;
+    const shouldAppend = !lastHist || distFromLast >= 2 || elapsedMs > 15000;
 
     if (shouldAppend) {
       db.prepare(
-        'INSERT INTO location_history (user_id, latitude, longitude, accuracy, speed, heading) VALUES (?, ?, ?, ?, ?, ?)'
-      ).run(userId, lat, lng, accuracy, speed, heading);
+        'INSERT INTO location_history (user_id, latitude, longitude, accuracy, speed, heading, motion_state, steps, provider) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run(userId, lat, lng, accuracy, speed, heading, motionState, steps, provider);
 
-      // Keep only the latest 50 history points per user
+      // Keep the latest 200 trail points per user for detailed movement/footsteps path
       db.prepare(
         `DELETE FROM location_history
          WHERE user_id = ? AND id NOT IN (
-           SELECT id FROM location_history WHERE user_id = ? ORDER BY id DESC LIMIT 50
+           SELECT id FROM location_history WHERE user_id = ? ORDER BY id DESC LIMIT 200
          )`
       ).run(userId, userId);
     }
@@ -1101,6 +1185,11 @@ function getUserLocationById(userId) {
               l.accuracy,
               l.speed,
               l.heading,
+              COALESCE(l.provider, '') AS provider,
+              COALESCE(l.steps, 0) AS steps,
+              COALESCE(l.cadence, 0) AS cadence,
+              COALESCE(l.motion_state, 'stationary') AS motion_state,
+              COALESCE(l.distance_meters, 0) AS distance_meters,
               COALESCE(l.status, 'unknown') AS status,
               COALESCE(l.error_message, '') AS error_message,
               l.updated_at
@@ -1124,6 +1213,11 @@ function getUserLocations() {
               l.accuracy,
               l.speed,
               l.heading,
+              COALESCE(l.provider, '') AS provider,
+              COALESCE(l.steps, 0) AS steps,
+              COALESCE(l.cadence, 0) AS cadence,
+              COALESCE(l.motion_state, 'stationary') AS motion_state,
+              COALESCE(l.distance_meters, 0) AS distance_meters,
               COALESCE(l.status, 'unknown') AS status,
               COALESCE(l.error_message, '') AS error_message,
               l.updated_at
@@ -1134,10 +1228,10 @@ function getUserLocations() {
     .all();
 }
 
-function getUserLocationHistory(userId, limit = 30) {
+function getUserLocationHistory(userId, limit = 150) {
   return db
     .prepare(
-      'SELECT id, user_id, latitude, longitude, accuracy, speed, heading, created_at FROM location_history WHERE user_id = ? ORDER BY id DESC LIMIT ?'
+      'SELECT id, user_id, latitude, longitude, accuracy, speed, heading, motion_state, steps, provider, created_at FROM location_history WHERE user_id = ? ORDER BY id DESC LIMIT ?'
     )
     .all(userId, limit);
 }

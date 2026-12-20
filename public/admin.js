@@ -92,7 +92,11 @@
   const selectedOsmLink = document.getElementById('selectedOsmLink');
   const locationMapEmpty = document.getElementById('locationMapEmpty');
   const locationMapFrameWrap = document.getElementById('locationMapFrameWrap');
-  const locationMapIframe = document.getElementById('locationMapIframe');
+  const locationTrailCanvas = document.getElementById('locationTrailCanvas');
+  const mapMotionHud = document.getElementById('mapMotionHud');
+  const mapZoomInBtn = document.getElementById('mapZoomInBtn');
+  const mapZoomOutBtn = document.getElementById('mapZoomOutBtn');
+  const mapRecenterBtn = document.getElementById('mapRecenterBtn');
   const selectedLocationMeta = document.getElementById('selectedLocationMeta');
   const locationHistoryTitle = document.getElementById('locationHistoryTitle');
   const locationHistoryCount = document.getElementById('locationHistoryCount');
@@ -197,7 +201,14 @@
     locations: [],
   };
   let selectedLocationUserId = null;
-  let lastRenderedMapKey = '';
+  let selectedLocationHistory = [];
+  let mapZoom = 18;
+  let mapCenter = null; // { lat, lng }
+  let mapAutoFollow = true;
+  let mapIsDragging = false;
+  let mapDragStart = null;
+  let mapAnimFrame = null;
+  const osmTileCache = new Map();
   let adminSocket = null;
   let noticeTimer = null;
 
@@ -614,18 +625,305 @@
     );
   }
 
-  function buildOsmEmbedUrl(lat, lng) {
-    const delta = 0.008;
-    const bbox = `${(lng - delta).toFixed(6)},${(lat - delta).toFixed(6)},${(lng + delta).toFixed(6)},${(lat + delta).toFixed(6)}`;
-    return `https://www.openstreetmap.org/export/embed.html?bbox=${encodeURIComponent(bbox)}&layer=mapnik&marker=${encodeURIComponent(`${lat},${lng}`)}`;
-  }
-
   function buildGoogleMapsUrl(lat, lng) {
     return `https://www.google.com/maps?q=${encodeURIComponent(`${lat},${lng}`)}`;
   }
 
   function buildOsmDirectUrl(lat, lng) {
-    return `https://www.openstreetmap.org/?mlat=${encodeURIComponent(lat)}&mlon=${encodeURIComponent(lng)}#map=16/${encodeURIComponent(lat)}/${encodeURIComponent(lng)}`;
+    return `https://www.openstreetmap.org/?mlat=${encodeURIComponent(lat)}&mlon=${encodeURIComponent(lng)}#map=18/${encodeURIComponent(lat)}/${encodeURIComponent(lng)}`;
+  }
+
+  function formatMotionBadge(motionState) {
+    switch (String(motionState || '').toLowerCase()) {
+      case 'walking':
+        return { icon: '🚶', label: 'Walking', cls: 'pill-green' };
+      case 'running':
+        return { icon: '🏃', label: 'Running', cls: 'pill-amber' };
+      case 'driving':
+        return { icon: '🚗', label: 'Moving Fast', cls: 'pill-amber' };
+      default:
+        return { icon: '🧍', label: 'Stationary', cls: 'pill-gray' };
+    }
+  }
+
+  function formatDistance(meters) {
+    const m = Number(meters || 0);
+    if (!Number.isFinite(m) || m <= 0) return '0 m';
+    if (m >= 1000) return `${(m / 1000).toFixed(2)} km`;
+    return `${Math.round(m)} m`;
+  }
+
+  function latLngToWorldPx(lat, lng, zoom) {
+    const scale = 256 * Math.pow(2, zoom);
+    const x = ((lng + 180) / 360) * scale;
+    const sinLat = Math.sin((lat * Math.PI) / 180);
+    const clampedSin = Math.max(-0.9999, Math.min(0.9999, sinLat));
+    const y = (0.5 - Math.log((1 + clampedSin) / (1 - clampedSin)) / (4 * Math.PI)) * scale;
+    return { x, y };
+  }
+
+  function worldPxToLatLng(x, y, zoom) {
+    const scale = 256 * Math.pow(2, zoom);
+    const lng = (x / scale) * 360 - 180;
+    const n = Math.PI - (2 * Math.PI * y) / scale;
+    const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+    return { lat, lng };
+  }
+
+  function getOsmTile(z, x, y) {
+    const maxTile = Math.pow(2, z);
+    const wrappedX = ((x % maxTile) + maxTile) % maxTile;
+    if (y < 0 || y >= maxTile) return null;
+    const key = `${z}/${wrappedX}/${y}`;
+    let entry = osmTileCache.get(key);
+    if (!entry) {
+      const img = new Image();
+      entry = { img, loaded: false, failed: false };
+      img.onload = () => {
+        entry.loaded = true;
+        drawTrailMap();
+      };
+      img.onerror = () => {
+        entry.failed = true;
+      };
+      img.src = `https://tile.openstreetmap.org/${z}/${wrappedX}/${y}.png`;
+      osmTileCache.set(key, entry);
+      if (osmTileCache.size > 160) {
+        const oldestKey = osmTileCache.keys().next().value;
+        osmTileCache.delete(oldestKey);
+      }
+    }
+    return entry;
+  }
+
+  function drawFootprintMarker(ctx, x, y, angleRad, isLeft) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angleRad);
+    const sideOffset = isLeft ? -4 : 4;
+    ctx.fillStyle = '#10b981';
+    ctx.strokeStyle = '#064e3b';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.ellipse(0, sideOffset, 4.2, 2.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawTrailMap() {
+    if (!locationTrailCanvas || !locationMapFrameWrap || locationMapFrameWrap.classList.contains('hidden')) {
+      return;
+    }
+    const locations = Array.isArray(state.locations) ? state.locations : [];
+    const selected = locations.find((l) => l.userId === selectedLocationUserId) || null;
+    if (!selected || !hasValidCoords(selected)) return;
+
+    if (mapAutoFollow || !mapCenter) {
+      mapCenter = { lat: selected.latitude, lng: selected.longitude };
+    }
+
+    const rect = locationMapFrameWrap.getBoundingClientRect();
+    const cssW = Math.max(280, Math.floor(rect.width));
+    const cssH = Math.max(280, Math.floor(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    if (locationTrailCanvas.width !== Math.floor(cssW * dpr) || locationTrailCanvas.height !== Math.floor(cssH * dpr)) {
+      locationTrailCanvas.width = Math.floor(cssW * dpr);
+      locationTrailCanvas.height = Math.floor(cssH * dpr);
+      locationTrailCanvas.style.width = `${cssW}px`;
+      locationTrailCanvas.style.height = `${cssH}px`;
+    }
+
+    const ctx = locationTrailCanvas.getContext('2d');
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // Background
+    ctx.fillStyle = '#131c31';
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const centerWorld = latLngToWorldPx(mapCenter.lat, mapCenter.lng, mapZoom);
+    const topLeftX = centerWorld.x - cssW / 2;
+    const topLeftY = centerWorld.y - cssH / 2;
+
+    // 1. Draw OpenStreetMap street tiles
+    const startTileX = Math.floor(topLeftX / 256);
+    const endTileX = Math.floor((topLeftX + cssW) / 256);
+    const startTileY = Math.floor(topLeftY / 256);
+    const endTileY = Math.floor((topLeftY + cssH) / 256);
+
+    for (let tx = startTileX; tx <= endTileX; tx++) {
+      for (let ty = startTileY; ty <= endTileY; ty++) {
+        const tile = getOsmTile(mapZoom, tx, ty);
+        const drawX = Math.round(tx * 256 - topLeftX);
+        const drawY = Math.round(ty * 256 - topLeftY);
+        if (tile && tile.loaded) {
+          ctx.drawImage(tile.img, drawX, drawY, 256, 256);
+        } else {
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
+          ctx.strokeRect(drawX, drawY, 256, 256);
+        }
+      }
+    }
+
+    const project = (lat, lng) => {
+      const wp = latLngToWorldPx(lat, lng, mapZoom);
+      return { x: wp.x - topLeftX, y: wp.y - topLeftY };
+    };
+
+    // Build chronological trail (oldest -> newest) + current live point
+    const trail = (Array.isArray(selectedLocationHistory) ? [...selectedLocationHistory].reverse() : [])
+      .filter((pt) => typeof pt.latitude === 'number' && typeof pt.longitude === 'number');
+    const lastTrail = trail[trail.length - 1];
+    if (
+      !lastTrail ||
+      Math.abs(lastTrail.latitude - selected.latitude) > 0.000005 ||
+      Math.abs(lastTrail.longitude - selected.longitude) > 0.000005
+    ) {
+      trail.push({ latitude: selected.latitude, longitude: selected.longitude });
+    }
+
+    const screenPts = trail.map((pt) => project(pt.latitude, pt.longitude));
+
+    // 2. Draw movement polyline + footsteps markers
+    if (screenPts.length >= 2) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      // Outer glow
+      ctx.strokeStyle = 'rgba(16, 185, 129, 0.35)';
+      ctx.lineWidth = 8;
+      ctx.beginPath();
+      ctx.moveTo(screenPts[0].x, screenPts[0].y);
+      for (let i = 1; i < screenPts.length; i++) {
+        ctx.lineTo(screenPts[i].x, screenPts[i].y);
+      }
+      ctx.stroke();
+
+      // Core dashed movement path
+      ctx.strokeStyle = '#059669';
+      ctx.lineWidth = 3.5;
+      ctx.setLineDash([7, 6]);
+      ctx.beginPath();
+      ctx.moveTo(screenPts[0].x, screenPts[0].y);
+      for (let i = 1; i < screenPts.length; i++) {
+        ctx.lineTo(screenPts[i].x, screenPts[i].y);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // Draw alternating footsteps along the path every ~24px
+      let carry = 0;
+      let stepToggle = false;
+      for (let i = 1; i < screenPts.length; i++) {
+        const p0 = screenPts[i - 1];
+        const p1 = screenPts[i];
+        const dx = p1.x - p0.x;
+        const dy = p1.y - p0.y;
+        const segLen = Math.hypot(dx, dy);
+        if (segLen < 1) continue;
+        const angle = Math.atan2(dy, dx);
+        let d = 24 - carry;
+        while (d <= segLen) {
+          const t = d / segLen;
+          const fx = p0.x + dx * t;
+          const fy = p0.y + dy * t;
+          drawFootprintMarker(ctx, fx, fy, angle, stepToggle);
+          stepToggle = !stepToggle;
+          d += 24;
+        }
+        carry = (carry + segLen) % 24;
+      }
+
+      // Start marker
+      const startPt = screenPts[0];
+      ctx.fillStyle = '#0f172a';
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(startPt.x, startPt.y, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 9px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('S', startPt.x, startPt.y + 0.5);
+    }
+
+    // 3. GPS accuracy radius circle
+    const curPt = project(selected.latitude, selected.longitude);
+    if (selected.accuracy != null && selected.accuracy > 0) {
+      const metersPerPx =
+        (156543.03392 * Math.cos((selected.latitude * Math.PI) / 180)) / Math.pow(2, mapZoom);
+      const accRadiusPx = Math.max(10, Math.min(220, selected.accuracy / metersPerPx));
+      ctx.fillStyle = 'rgba(59, 130, 246, 0.16)';
+      ctx.strokeStyle = 'rgba(59, 130, 246, 0.55)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(curPt.x, curPt.y, accRadiusPx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 4. Directional heading cone (from GPS heading or last trail segment)
+    let headingDeg = selected.heading;
+    if ((headingDeg == null || !Number.isFinite(headingDeg)) && screenPts.length >= 2) {
+      const prev = screenPts[screenPts.length - 2];
+      const curr = screenPts[screenPts.length - 1];
+      if (Math.hypot(curr.x - prev.x, curr.y - prev.y) > 4) {
+        const rad = Math.atan2(curr.y - prev.y, curr.x - prev.x);
+        headingDeg = ((rad * 180) / Math.PI + 90 + 360) % 360;
+      }
+    }
+    if (headingDeg != null && Number.isFinite(headingDeg)) {
+      const rad = ((headingDeg - 90) * Math.PI) / 180;
+      ctx.save();
+      ctx.translate(curPt.x, curPt.y);
+      ctx.rotate(rad);
+      ctx.fillStyle = 'rgba(37, 99, 235, 0.32)';
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, 32, -0.42, 0.42);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 5. Animated pulsing live pin
+    const pulse = (Math.sin(Date.now() / 360) + 1) / 2;
+    if (selected.online && selected.status === 'active') {
+      ctx.fillStyle = `rgba(16, 185, 129, ${(0.35 - pulse * 0.25).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(curPt.x, curPt.y, 12 + pulse * 14, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(curPt.x, curPt.y, 9, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = selected.online ? '#10b981' : '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(curPt.x, curPt.y, 6.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function startMapPulseLoop() {
+    if (mapAnimFrame) return;
+    const tick = () => {
+      if (locationMapFrameWrap && !locationMapFrameWrap.classList.contains('hidden')) {
+        drawTrailMap();
+      }
+      mapAnimFrame = requestAnimationFrame(tick);
+    };
+    mapAnimFrame = requestAnimationFrame(tick);
   }
 
   function openUserLocationTab(userId) {
@@ -640,10 +938,29 @@
     loadLocationHistory(userId);
   }
 
+  const BG_LIVE_WINDOW_MS = 90 * 1000;
+
+  function parseUtcMs(iso) {
+    if (!iso) return 0;
+    const str = String(iso).trim();
+    if (!str) return 0;
+    const ms = Date.parse(str.includes('T') ? str : str.replace(' ', 'T') + 'Z');
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  function isBackgroundLive(loc) {
+    if (!loc || loc.online || !hasValidCoords(loc) || loc.status !== 'active') return false;
+    const updatedMs = parseUtcMs(loc.updatedAt);
+    return updatedMs > 0 && Date.now() - updatedMs <= BG_LIVE_WINDOW_MS;
+  }
+
   function getLocationStatusInfo(loc) {
     const hasCoords = hasValidCoords(loc);
     if (loc.online && hasCoords && loc.status === 'active') {
       return { label: 'Live GPS', pillClass: 'pill-green', isLive: true };
+    }
+    if (isBackgroundLive(loc)) {
+      return { label: 'Live GPS (BG)', pillClass: 'pill-green', isLive: true };
     }
     if (loc.status === 'denied') {
       return { label: 'Permission Denied', pillClass: 'pill-red', isLive: false };
@@ -664,7 +981,7 @@
   }
 
   function renderSelectedLocationMap() {
-    if (!locationMapEmpty || !locationMapFrameWrap || !locationMapIframe) return;
+    if (!locationMapEmpty || !locationMapFrameWrap || !locationTrailCanvas) return;
     const locations = Array.isArray(state.locations) ? state.locations : [];
     let selected = locations.find((l) => l.userId === selectedLocationUserId) || null;
     if (!selected) {
@@ -672,11 +989,13 @@
         locations.find((l) => l.online && hasValidCoords(l)) ||
         locations.find((l) => hasValidCoords(l)) ||
         null;
-      if (selected) selectedLocationUserId = selected.userId;
+      if (selected) {
+        selectedLocationUserId = selected.userId;
+        loadLocationHistory(selected.userId);
+      }
     }
 
     if (!selected || !hasValidCoords(selected)) {
-      lastRenderedMapKey = '';
       selectedMapTitle.textContent = selected ? `${selected.displayName} — No Coordinates Yet` : 'Live Map View';
       selectedMapSubtitle.textContent = selected
         ? (selected.errorMessage || 'Waiting for user device to share GPS coordinates')
@@ -689,9 +1008,9 @@
     }
 
     const statusInfo = getLocationStatusInfo(selected);
+    const motion = formatMotionBadge(selected.motionState);
     const latStr = selected.latitude.toFixed(6);
     const lngStr = selected.longitude.toFixed(6);
-    const mapKey = `${selected.userId}:${latStr},${lngStr}`;
 
     selectedMapTitle.textContent = `${selected.displayName} ${selected.pairId ? `(Pair #${selected.pairId})` : ''}`;
     selectedMapSubtitle.textContent = `${statusInfo.label} • Updated ${formatDateTime(selected.updatedAt)}`;
@@ -701,18 +1020,28 @@
     locationMapEmpty.classList.add('hidden');
     locationMapFrameWrap.classList.remove('hidden');
 
-    if (lastRenderedMapKey !== mapKey) {
-      lastRenderedMapKey = mapKey;
-      locationMapIframe.src = buildOsmEmbedUrl(selected.latitude, selected.longitude);
+    if (mapMotionHud) {
+      const stepsStr = selected.steps > 0 ? ` • 👣 ${selected.steps} steps` : '';
+      const cadStr = selected.cadence > 0 ? ` (${Math.round(selected.cadence)}/min)` : '';
+      mapMotionHud.textContent = `${motion.icon} ${motion.label}${stepsStr}${cadStr}`;
     }
 
-    const accText = selected.accuracy != null ? `±${Math.round(selected.accuracy)}m` : 'N/A';
-    const speedText = selected.speed != null && selected.speed > 0 ? `${(selected.speed * 3.6).toFixed(1)} km/h` : 'Stationary';
+    if (mapAutoFollow || !mapCenter) {
+      mapCenter = { lat: selected.latitude, lng: selected.longitude };
+    }
+    startMapPulseLoop();
+    drawTrailMap();
+
+    const provLabel = selected.provider ? ` (${selected.provider.toUpperCase()})` : '';
+    const accText = selected.accuracy != null ? `±${Math.round(selected.accuracy)}m${provLabel}` : 'N/A';
+    const speedText = selected.speed != null && selected.speed > 0.3 ? `${(selected.speed * 3.6).toFixed(1)} km/h` : '0 km/h';
     selectedLocationMeta.innerHTML = `
-      <span><strong>Coords:</strong> <code>${escapeHtml(latStr)}, ${escapeHtml(lngStr)}</code></span>
+      <span><strong>Motion:</strong> ${motion.icon} ${escapeHtml(motion.label)}</span>
+      <span><strong>Footsteps:</strong> 👣 ${escapeHtml(selected.steps || 0)}${selected.cadence > 0 ? ` (${Math.round(selected.cadence)} spm)` : ''}</span>
+      <span><strong>Distance:</strong> ${escapeHtml(formatDistance(selected.distanceMeters))}</span>
       <span><strong>Accuracy:</strong> ${escapeHtml(accText)}</span>
       <span><strong>Speed:</strong> ${escapeHtml(speedText)}</span>
-      <span><strong>Updated:</strong> ${escapeHtml(formatDateTime(selected.updatedAt))}</span>
+      <span><strong>Coords:</strong> <code>${escapeHtml(latStr)}, ${escapeHtml(lngStr)}</code></span>
     `;
     selectedLocationMeta.classList.remove('hidden');
   }
@@ -720,7 +1049,9 @@
   function renderLocations() {
     if (!locationsList) return;
     const locations = Array.isArray(state.locations) ? state.locations : [];
-    const liveCount = locations.filter((l) => l.online && hasValidCoords(l) && l.status === 'active').length;
+    const liveCount = locations.filter(
+      (l) => (l.online && hasValidCoords(l) && l.status === 'active') || isBackgroundLive(l)
+    ).length;
     const withCoordsCount = locations.filter((l) => hasValidCoords(l)).length;
 
     if (locationCountBadge) locationCountBadge.textContent = String(liveCount || withCoordsCount);
@@ -742,10 +1073,15 @@
       card.className = `user-card location-user-card${isSelected ? ' location-user-card-active' : ''}`;
 
       const statusInfo = getLocationStatusInfo(loc);
+      const motion = formatMotionBadge(loc.motionState);
       const hasCoords = hasValidCoords(loc);
+      const provTag = loc.provider ? ` ${loc.provider.toUpperCase()}` : '';
       const coordsLine = hasCoords
-        ? `<code>${loc.latitude.toFixed(6)}, ${loc.longitude.toFixed(6)}</code>${loc.accuracy != null ? ` · ±${Math.round(loc.accuracy)}m` : ''}`
+        ? `<code>${loc.latitude.toFixed(6)}, ${loc.longitude.toFixed(6)}</code>${loc.accuracy != null ? ` · ±${Math.round(loc.accuracy)}m${escapeHtml(provTag)}` : ''}`
         : `<span class="partner-sub">${escapeHtml(loc.errorMessage || 'No coordinates recorded yet')}</span>`;
+      const motionLine = hasCoords
+        ? `<div class="partner-sub" style="margin-top:3px;">${motion.icon} <strong>${escapeHtml(motion.label)}</strong> · 👣 ${escapeHtml(loc.steps || 0)} steps · 📏 ${escapeHtml(formatDistance(loc.distanceMeters))}</div>`
+        : '';
 
       card.innerHTML = `
         <div class="user-card-top">
@@ -753,8 +1089,9 @@
             <strong>${escapeHtml(loc.displayName)}</strong>
             ${loc.pairId ? `<span class="pill pill-gray" style="margin-left:6px;font-size:11px;padding:1px 7px;">Pair #${escapeHtml(loc.pairId)}</span>` : ''}
             <div style="margin: 6px 0 4px; font-size: 13px;">${coordsLine}</div>
+            ${motionLine}
             <div class="partner-sub">
-              ${loc.online ? '🟢 Online' : '⚫ Offline'} · Updated: ${escapeHtml(formatDateTime(loc.updatedAt))}
+              ${loc.online ? '🟢 Online' : isBackgroundLive(loc) ? '📡 Background Live' : '⚫ Offline'} · Updated: ${escapeHtml(formatDateTime(loc.updatedAt))}
             </div>
           </div>
           <span class="pill ${statusInfo.pillClass}">${statusInfo.isLive ? '<span class="live-pulse-dot"></span>' : ''}${escapeHtml(statusInfo.label)}</span>
@@ -766,9 +1103,10 @@
 
       const mapBtn = document.createElement('button');
       mapBtn.className = `btn btn-sm ${isSelected ? 'btn-primary' : 'btn-outline'}`;
-      mapBtn.textContent = hasCoords ? '🗺️ View Map' : 'Inspect';
+      mapBtn.textContent = hasCoords ? '🗺️ View Trail' : 'Inspect';
       mapBtn.addEventListener('click', () => {
         selectedLocationUserId = loc.userId;
+        mapAutoFollow = true;
         renderLocations();
         loadLocationHistory(loc.userId);
       });
@@ -810,6 +1148,10 @@
       if (!res.ok) return;
       const data = await res.json();
       const history = Array.isArray(data.history) ? data.history : [];
+      if (userId === selectedLocationUserId) {
+        selectedLocationHistory = history;
+        drawTrailMap();
+      }
       if (locationHistoryCount) {
         locationHistoryCount.textContent = `${history.length} ${history.length === 1 ? 'point' : 'points'}`;
       }
@@ -818,17 +1160,20 @@
         return;
       }
       locationHistoryList.innerHTML = history
+        .slice(0, 50)
         .map((pt) => {
           const latStr = Number(pt.latitude).toFixed(6);
           const lngStr = Number(pt.longitude).toFixed(6);
           const acc = pt.accuracy != null ? `±${Math.round(pt.accuracy)}m` : '';
+          const motion = formatMotionBadge(pt.motion_state);
+          const stepsTag = pt.steps > 0 ? ` · 👣 ${pt.steps}` : '';
           const gUrl = buildGoogleMapsUrl(pt.latitude, pt.longitude);
           return `
             <div class="location-history-row">
               <div>
                 <code>${escapeHtml(latStr)}, ${escapeHtml(lngStr)}</code>
                 ${acc ? `<span class="partner-sub" style="margin-left:6px;">${escapeHtml(acc)}</span>` : ''}
-                <div class="partner-sub">${escapeHtml(formatDateTime(pt.created_at))}</div>
+                <div class="partner-sub">${motion.icon} ${escapeHtml(motion.label)}${escapeHtml(stepsTag)} · ${escapeHtml(formatDateTime(pt.created_at))}</div>
               </div>
               <a href="${escapeHtml(gUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-sm">Maps ↗</a>
             </div>
@@ -1337,7 +1682,8 @@
     if (res.ok) {
       const data = await res.json().catch(() => ({}));
       state.locations = Array.isArray(data.locations) ? data.locations : [];
-      lastRenderedMapKey = '';
+      selectedLocationHistory = [];
+      mapCenter = null;
       renderLocations();
       if (locationHistoryList) {
         locationHistoryList.innerHTML = '<p class="partner-sub">Location history cleared.</p>';
@@ -1346,6 +1692,62 @@
       showNotice('Cleared all stored location data.');
     }
   });
+
+  // Interactive Canvas Trail Map Controls (Zoom, Pan, Recenter)
+  mapZoomInBtn?.addEventListener('click', () => {
+    mapZoom = Math.min(19, mapZoom + 1);
+    drawTrailMap();
+  });
+
+  mapZoomOutBtn?.addEventListener('click', () => {
+    mapZoom = Math.max(13, mapZoom - 1);
+    drawTrailMap();
+  });
+
+  mapRecenterBtn?.addEventListener('click', () => {
+    mapAutoFollow = true;
+    const selected = (state.locations || []).find((l) => l.userId === selectedLocationUserId);
+    if (selected && hasValidCoords(selected)) {
+      mapCenter = { lat: selected.latitude, lng: selected.longitude };
+    }
+    drawTrailMap();
+  });
+
+  if (locationTrailCanvas) {
+    locationTrailCanvas.addEventListener('pointerdown', (e) => {
+      if (!mapCenter) return;
+      mapIsDragging = true;
+      mapAutoFollow = false;
+      mapDragStart = { x: e.clientX, y: e.clientY, center: { ...mapCenter } };
+      locationTrailCanvas.setPointerCapture?.(e.pointerId);
+    });
+
+    locationTrailCanvas.addEventListener('pointermove', (e) => {
+      if (!mapIsDragging || !mapDragStart) return;
+      const dx = e.clientX - mapDragStart.x;
+      const dy = e.clientY - mapDragStart.y;
+      const startWorld = latLngToWorldPx(mapDragStart.center.lat, mapDragStart.center.lng, mapZoom);
+      mapCenter = worldPxToLatLng(startWorld.x - dx, startWorld.y - dy, mapZoom);
+      drawTrailMap();
+    });
+
+    const endDrag = () => {
+      mapIsDragging = false;
+      mapDragStart = null;
+    };
+    locationTrailCanvas.addEventListener('pointerup', endDrag);
+    locationTrailCanvas.addEventListener('pointercancel', endDrag);
+
+    locationTrailCanvas.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        mapZoom = e.deltaY < 0 ? Math.min(19, mapZoom + 1) : Math.max(13, mapZoom - 1);
+        drawTrailMap();
+      },
+      { passive: false }
+    );
+  }
 
   if (cloudSyncNowBtn) {
     cloudSyncNowBtn.addEventListener('click', async () => {
@@ -1412,6 +1814,13 @@
       }
     });
   }
+
+  // Re-evaluate Background Live GPS freshness every 15s
+  setInterval(() => {
+    if (Array.isArray(state.locations) && state.locations.length > 0 && !dashboardView.classList.contains('hidden')) {
+      renderLocations();
+    }
+  }, 15000);
 
   // Check existing admin session
   (async function init() {

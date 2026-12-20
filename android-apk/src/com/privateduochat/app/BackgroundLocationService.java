@@ -1,0 +1,652 @@
+package com.privateduochat.app;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.webkit.CookieManager;
+
+import org.json.JSONObject;
+
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+
+public class BackgroundLocationService extends Service {
+    public static final String ACTION_START = "com.privateduochat.app.ACTION_START_BG_LOC";
+    public static final String ACTION_STOP = "com.privateduochat.app.ACTION_STOP_BG_LOC";
+    public static final String ACTION_PING = "com.privateduochat.app.ACTION_PING_BG_LOC";
+
+    public static final String PREFS_NAME = "duo_chat_prefs";
+    public static final String KEY_SERVER_URL = "server_url";
+    public static final String KEY_AUTH_COOKIE = "bg_auth_cookie";
+    public static final String KEY_LOCATION_TOKEN = "bg_location_token";
+    public static final String KEY_BG_ENABLED = "bg_loc_enabled";
+    public static final String KEY_ACTIVE_PRESET = "active_launcher_preset";
+
+    private static final String CHANNEL_ID = "study_bg_sync_channel";
+    private static final int NOTIFICATION_ID = 4401;
+    private static final long MIN_HTTP_POST_INTERVAL_MS = 4000L;
+    private static final long HEARTBEAT_INTERVAL_MS = 20000L;
+
+    public interface ForegroundCallback {
+        void onServiceLocationJson(String json);
+    }
+
+    private static volatile ForegroundCallback foregroundCallback = null;
+    private static volatile boolean activityInForeground = false;
+
+    public static void setForegroundState(boolean inForeground, ForegroundCallback callback) {
+        activityInForeground = inForeground;
+        foregroundCallback = inForeground ? callback : null;
+    }
+
+    private LocationManager locationManager;
+    private LocationListener locationListener;
+    private Location bestCurrentLocation;
+    private boolean locationUpdatesActive = false;
+
+    private SensorManager sensorManager;
+    private SensorEventListener stepSensorListener;
+    private int sessionSteps = 0;
+    private float initialStepCounterBase = -1f;
+    private final List<Long> recentStepTimestamps = new ArrayList<>();
+    private long lastStepDispatchAt = 0L;
+
+    private long lastHttpPostAt = 0L;
+    private ExecutorService networkExecutor;
+    private Handler mainHandler;
+    private final Runnable heartbeatRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isBgTrackingEnabled()) {
+                stopSelf();
+                return;
+            }
+            if (!activityInForeground) {
+                Location loc = bestCurrentLocation;
+                if (loc == null && locationManager != null) {
+                    loc = getBestLastKnownLocation(locationManager);
+                    if (loc != null) {
+                        bestCurrentLocation = loc;
+                    }
+                }
+                if (loc != null) {
+                    dispatchLocation(loc, true);
+                }
+            }
+            if (mainHandler != null) {
+                mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
+            }
+        }
+    };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        networkExecutor = Executors.newSingleThreadExecutor();
+        mainHandler = new Handler(Looper.getMainLooper());
+        createNotificationChannel();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent != null ? intent.getAction() : ACTION_START;
+
+        if (ACTION_STOP.equals(action)) {
+            setBgTrackingEnabled(false);
+            stopTrackingResources();
+            stopForegroundCompat();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        if (!hasLocationPermissions()) {
+            stopForegroundCompat();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        if (ACTION_START.equals(action)) {
+            setBgTrackingEnabled(true);
+        } else if (!isBgTrackingEnabled()) {
+            stopForegroundCompat();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        if (!promoteToForeground()) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        startTrackingResources();
+
+        if (ACTION_PING.equals(action)) {
+            Location last = getBestLastKnownLocation(locationManager);
+            if (last != null && isBetterLocation(last, bestCurrentLocation)) {
+                bestCurrentLocation = last;
+            }
+            if (bestCurrentLocation != null) {
+                dispatchLocation(bestCurrentLocation, true);
+            }
+        }
+
+        mainHandler.removeCallbacks(heartbeatRunnable);
+        mainHandler.postDelayed(heartbeatRunnable, HEARTBEAT_INTERVAL_MS);
+
+        return START_STICKY;
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public void onDestroy() {
+        if (mainHandler != null) {
+            mainHandler.removeCallbacks(heartbeatRunnable);
+        }
+        stopTrackingResources();
+        if (networkExecutor != null) {
+            networkExecutor.shutdownNow();
+            networkExecutor = null;
+        }
+        super.onDestroy();
+    }
+
+    private boolean isBgTrackingEnabled() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        return prefs.getBoolean(KEY_BG_ENABLED, false);
+    }
+
+    private void setBgTrackingEnabled(boolean enabled) {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        prefs.edit().putBoolean(KEY_BG_ENABLED, enabled).apply();
+    }
+
+    private boolean hasLocationPermissions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(
+                    CHANNEL_ID,
+                    "Background Location Sync",
+                    NotificationManager.IMPORTANCE_LOW
+            );
+            channel.setDescription("Keeps live GPS location synced while app is in background");
+            channel.setShowBadge(false);
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.createNotificationChannel(channel);
+            }
+        }
+    }
+
+    private String getPresetTitle() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String preset = prefs.getString(KEY_ACTIVE_PRESET, "study");
+        if ("notes".equals(preset)) return "Notes";
+        if ("calculator".equals(preset)) return "Calculator";
+        if ("calendar".equals(preset)) return "Calendar";
+        return "Study";
+    }
+
+    private boolean promoteToForeground() {
+        try {
+            Intent openIntent = new Intent(this, MainActivity.class);
+            openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, openIntent, piFlags);
+
+            Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? new Notification.Builder(this, CHANNEL_ID)
+                    : new Notification.Builder(this);
+
+            Notification notification = builder
+                    .setContentTitle(getPresetTitle())
+                    .setContentText("Live location sync active")
+                    .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                    .setContentIntent(pendingIntent)
+                    .setOngoing(true)
+                    .build();
+
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
+            }
+            return true;
+        } catch (SecurityException se) {
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void stopForegroundCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private Location getBestLastKnownLocation(LocationManager lm) {
+        if (lm == null || !hasLocationPermissions()) return null;
+        Location best = null;
+        String[] providers = new String[]{
+                LocationManager.GPS_PROVIDER,
+                LocationManager.NETWORK_PROVIDER,
+                LocationManager.PASSIVE_PROVIDER
+        };
+        for (String provider : providers) {
+            try {
+                Location cand = lm.getLastKnownLocation(provider);
+                if (cand == null) continue;
+                if (best == null || cand.getTime() > best.getTime()) {
+                    best = cand;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return best;
+    }
+
+    @SuppressLint("MissingPermission")
+    private void startTrackingResources() {
+        if (locationManager == null) {
+            locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+        }
+        if (locationManager == null) return;
+
+        boolean gpsEnabled = false;
+        boolean netEnabled = false;
+        try {
+            gpsEnabled = locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER);
+        } catch (Exception ignored) {
+        }
+        try {
+            netEnabled = locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
+        } catch (Exception ignored) {
+        }
+
+        Location lastBest = getBestLastKnownLocation(locationManager);
+        if (lastBest != null && isBetterLocation(lastBest, bestCurrentLocation)) {
+            bestCurrentLocation = lastBest;
+            dispatchLocation(lastBest, true);
+        }
+
+        if (!gpsEnabled && !netEnabled) {
+            dispatchStatus("unavailable", "Device GPS / Location is turned off");
+            return;
+        }
+
+        startStepSensor();
+
+        if (locationUpdatesActive && locationListener != null) {
+            return;
+        }
+
+        locationListener = new LocationListener() {
+            @Override
+            public void onLocationChanged(Location location) {
+                if (isBetterLocation(location, bestCurrentLocation)) {
+                    bestCurrentLocation = location;
+                    dispatchLocation(location, false);
+                }
+            }
+
+            @Override
+            public void onStatusChanged(String provider, int status, Bundle extras) {
+            }
+
+            @Override
+            public void onProviderEnabled(String provider) {
+            }
+
+            @Override
+            public void onProviderDisabled(String provider) {
+            }
+        };
+
+        try {
+            if (gpsEnabled) {
+                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 2500L, 2f, locationListener, Looper.getMainLooper());
+            }
+            if (netEnabled) {
+                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 4000L, 3f, locationListener, Looper.getMainLooper());
+            }
+            locationUpdatesActive = true;
+        } catch (Exception e) {
+            dispatchStatus("unavailable", "Could not start GPS updates: " + e.getMessage());
+        }
+    }
+
+    private void stopTrackingResources() {
+        stopStepSensor();
+        if (locationManager != null && locationListener != null) {
+            try {
+                locationManager.removeUpdates(locationListener);
+            } catch (Exception ignored) {
+            }
+        }
+        locationListener = null;
+        locationUpdatesActive = false;
+    }
+
+    private double computeStepCadence() {
+        long now = System.currentTimeMillis();
+        long windowMs = 20000L;
+        while (!recentStepTimestamps.isEmpty() && now - recentStepTimestamps.get(0) > windowMs) {
+            recentStepTimestamps.remove(0);
+        }
+        if (recentStepTimestamps.size() < 2) return 0.0;
+        long spanMs = Math.max(2000L, now - recentStepTimestamps.get(0));
+        return (recentStepTimestamps.size() * 60000.0) / spanMs;
+    }
+
+    private String computeMotionState(Location loc, double cadence) {
+        float speed = (loc != null && loc.hasSpeed()) ? loc.getSpeed() : 0f;
+        long now = System.currentTimeMillis();
+        boolean steppedRecently = !recentStepTimestamps.isEmpty()
+                && (now - recentStepTimestamps.get(recentStepTimestamps.size() - 1) <= 6000L);
+        if (speed >= 5.5f) return "driving";
+        if (speed >= 2.5f || cadence >= 135.0) return "running";
+        if (steppedRecently || speed >= 0.55f || cadence >= 25.0) return "walking";
+        return "stationary";
+    }
+
+    private boolean isBetterLocation(Location candidate, Location currentBest) {
+        if (candidate == null) return false;
+        if (currentBest == null) return true;
+
+        long timeDelta = candidate.getTime() - currentBest.getTime();
+        boolean isSignificantlyNewer = timeDelta > 15000L;
+        boolean isSignificantlyOlder = timeDelta < -15000L;
+        boolean isNewer = timeDelta > 0;
+
+        if (isSignificantlyNewer) return true;
+        if (isSignificantlyOlder) return false;
+
+        int accuracyDelta = (int) (candidate.getAccuracy() - currentBest.getAccuracy());
+        boolean isMoreAccurate = accuracyDelta < 0;
+        boolean isSignificantlyLessAccurate = accuracyDelta > 35;
+
+        String candProv = candidate.getProvider() != null ? candidate.getProvider() : "";
+        String currProv = currentBest.getProvider() != null ? currentBest.getProvider() : "";
+        boolean isSameProvider = candProv.equals(currProv);
+
+        if ("gps".equals(currProv) && !"gps".equals(candProv) && Math.abs(timeDelta) < 12000L && accuracyDelta > 10) {
+            return false;
+        }
+
+        if (isMoreAccurate) return true;
+        if (isNewer && !isSignificantlyLessAccurate) return true;
+        return isNewer && isSameProvider && accuracyDelta <= 60;
+    }
+
+    private void startStepSensor() {
+        if (stepSensorListener != null) return;
+        try {
+            if (sensorManager == null) {
+                sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+            }
+            if (sensorManager == null) return;
+            Sensor detector = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR);
+            Sensor counter = detector == null ? sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER) : null;
+            Sensor chosen = detector != null ? detector : counter;
+            if (chosen == null) return;
+
+            stepSensorListener = new SensorEventListener() {
+                @Override
+                public void onSensorChanged(SensorEvent event) {
+                    if (event == null || event.values == null || event.values.length == 0) return;
+                    long now = System.currentTimeMillis();
+                    if (event.sensor.getType() == Sensor.TYPE_STEP_DETECTOR) {
+                        sessionSteps += 1;
+                        recentStepTimestamps.add(now);
+                    } else if (event.sensor.getType() == Sensor.TYPE_STEP_COUNTER) {
+                        float total = event.values[0];
+                        if (initialStepCounterBase < 0f) {
+                            initialStepCounterBase = total;
+                            return;
+                        }
+                        int delta = Math.max(0, Math.round(total - initialStepCounterBase) - sessionSteps);
+                        if (delta > 0) {
+                            sessionSteps += delta;
+                            for (int i = 0; i < Math.min(delta, 5); i++) {
+                                recentStepTimestamps.add(now);
+                            }
+                        }
+                    }
+                    if (bestCurrentLocation != null && now - lastStepDispatchAt >= 3000L) {
+                        lastStepDispatchAt = now;
+                        dispatchLocation(bestCurrentLocation, false);
+                    }
+                }
+
+                @Override
+                public void onAccuracyChanged(Sensor sensor, int accuracy) {
+                }
+            };
+            sensorManager.registerListener(stepSensorListener, chosen, SensorManager.SENSOR_DELAY_UI);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void stopStepSensor() {
+        if (sensorManager != null && stepSensorListener != null) {
+            try {
+                sensorManager.unregisterListener(stepSensorListener);
+            } catch (Exception ignored) {
+            }
+        }
+        stepSensorListener = null;
+    }
+
+    private void dispatchLocation(Location loc, boolean forceHttp) {
+        if (loc == null) return;
+        double cadence = computeStepCadence();
+        String motionState = computeMotionState(loc, cadence);
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("latitude", loc.getLatitude());
+            obj.put("longitude", loc.getLongitude());
+            if (loc.hasAccuracy()) obj.put("accuracy", loc.getAccuracy());
+            if (loc.hasSpeed()) obj.put("speed", loc.getSpeed());
+            if (loc.hasBearing()) obj.put("heading", loc.getBearing());
+            obj.put("provider", loc.getProvider() != null ? loc.getProvider() : "gps");
+            obj.put("steps", sessionSteps);
+            obj.put("cadence", Math.round(cadence * 10.0) / 10.0);
+            obj.put("motionState", motionState);
+            obj.put("status", "active");
+            obj.put("errorMessage", "");
+            obj.put("source", activityInForeground ? "android_native" : "android_background");
+            String json = obj.toString();
+
+            ForegroundCallback cb = foregroundCallback;
+            if (activityInForeground && cb != null) {
+                cb.onServiceLocationJson(json);
+                return;
+            }
+            postLocationOverHttp(json, forceHttp);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void dispatchStatus(String status, String errorMessage) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("status", status != null ? status : "unknown");
+            obj.put("errorMessage", errorMessage != null ? errorMessage : "");
+            obj.put("source", activityInForeground ? "android_native" : "android_background");
+            String json = obj.toString();
+
+            ForegroundCallback cb = foregroundCallback;
+            if (activityInForeground && cb != null) {
+                cb.onServiceLocationJson(json);
+                return;
+            }
+            postLocationOverHttp(json, true);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean isLocalLanUrl(String url) {
+        if (url == null) return false;
+        try {
+            String host = Uri.parse(url).getHost();
+            if (host == null) return false;
+            return host.equals("localhost")
+                    || host.equals("127.0.0.1")
+                    || host.startsWith("192.168.")
+                    || host.startsWith("10.")
+                    || host.startsWith("172.");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void postLocationOverHttp(final String jsonBody, boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && now - lastHttpPostAt < MIN_HTTP_POST_INTERVAL_MS) {
+            return;
+        }
+        lastHttpPostAt = now;
+
+        if (networkExecutor == null || networkExecutor.isShutdown()) return;
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        final String baseUrl = prefs.getString(KEY_SERVER_URL, "https://study-private-chat.onrender.com");
+        final String locationToken = prefs.getString(KEY_LOCATION_TOKEN, "");
+        String cookie = null;
+        try {
+            cookie = CookieManager.getInstance().getCookie(baseUrl);
+        } catch (Exception ignored) {
+        }
+        if (cookie == null || cookie.trim().isEmpty()) {
+            cookie = prefs.getString(KEY_AUTH_COOKIE, "");
+        }
+        final String finalCookie = cookie;
+        final boolean hasToken = locationToken != null && !locationToken.trim().isEmpty();
+        final boolean hasCookie = finalCookie != null && !finalCookie.trim().isEmpty();
+        if (!hasToken && !hasCookie) {
+            return;
+        }
+
+        networkExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                String cleanBase = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+                URL url = new URL(cleanBase + "/api/location/update");
+                conn = (HttpURLConnection) url.openConnection();
+                if (conn instanceof HttpsURLConnection && isLocalLanUrl(cleanBase)) {
+                    configureLocalLanSsl((HttpsURLConnection) conn);
+                }
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(10000);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                if (hasToken) {
+                    conn.setRequestProperty("Authorization", "Bearer " + locationToken.trim());
+                }
+                if (hasCookie) {
+                    conn.setRequestProperty("Cookie", finalCookie);
+                }
+
+                byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                }
+
+                int code = conn.getResponseCode();
+                if (code == 401 || code == 403) {
+                    // User logged out, disabled, or admin blocked location -> stop background service
+                    setBgTrackingEnabled(false);
+                    if (mainHandler != null) {
+                        mainHandler.post(() -> {
+                            stopTrackingResources();
+                            stopForegroundCompat();
+                            stopSelf();
+                        });
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) {
+                    try {
+                        conn.disconnect();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        });
+    }
+
+    @SuppressLint("TrustAllX509TrustManager")
+    private void configureLocalLanSsl(HttpsURLConnection conn) {
+        try {
+            TrustManager[] trustAll = new TrustManager[]{
+                    new X509TrustManager() {
+                        public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                        public void checkClientTrusted(X509Certificate[] certs, String authType) {}
+                        public void checkServerTrusted(X509Certificate[] certs, String authType) {}
+                    }
+            };
+            SSLContext sc = SSLContext.getInstance("TLS");
+            sc.init(null, trustAll, new SecureRandom());
+            conn.setSSLSocketFactory(sc.getSocketFactory());
+            conn.setHostnameVerifier((HostnameVerifier) (hostname, session) -> true);
+        } catch (Exception ignored) {
+        }
+    }
+}

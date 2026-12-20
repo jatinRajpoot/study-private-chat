@@ -153,6 +153,8 @@
   let locationWatchId = null;
   let lastLocationSentAt = 0;
   let lastKnownLocationPayload = null;
+  let webEstimatedSteps = 0;
+  let lastWebGoodFix = null;
 
   // WebRTC Call State (High-Quality + Resilient ICE Recovery)
   const ICE_CONFIG = {
@@ -336,23 +338,196 @@
     return !settings.permissions || settings.permissions.location !== false;
   }
 
+  const BG_LOCATION_TOKEN_KEY = 'duo_bg_location_token_v1';
+  let bgLocationHeartbeatTimer = null;
+
+  function getSavedLocationToken() {
+    try {
+      const tok = localStorage.getItem(BG_LOCATION_TOKEN_KEY);
+      return tok && tok.trim() ? tok.trim() : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function saveLocationToken(token) {
+    if (!token || !String(token).trim()) return;
+    const clean = String(token).trim();
+    try {
+      localStorage.setItem(BG_LOCATION_TOKEN_KEY, clean);
+    } catch {}
+    if (window.AndroidApp && typeof window.AndroidApp.setLocationToken === 'function') {
+      try {
+        window.AndroidApp.setLocationToken(clean);
+      } catch {}
+    }
+  }
+
+  function clearSavedLocationToken() {
+    try {
+      localStorage.removeItem(BG_LOCATION_TOKEN_KEY);
+    } catch {}
+  }
+
+  function postLocationViaHttp(payload) {
+    const token = getSavedLocationToken();
+    if (!token || !isLocationAllowed()) return;
+    try {
+      fetch('/api/location/update', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+        keepalive: true,
+        cache: 'no-store',
+      })
+        .then((res) => {
+          if (res.status === 401 || res.status === 403) {
+            clearSavedLocationToken();
+            stopLiveLocationTracking({ clearToken: true });
+          }
+        })
+        .catch(() => {});
+    } catch {}
+  }
+
+  function startBgLocationHeartbeat() {
+    if (bgLocationHeartbeatTimer) return;
+    bgLocationHeartbeatTimer = setInterval(() => {
+      if (!isLocationAllowed()) {
+        stopLiveLocationTracking({ clearToken: true });
+        return;
+      }
+      if (socket && socket.connected && currentUser) {
+        if (lastKnownLocationPayload && Date.now() - lastLocationSentAt >= 15000) {
+          emitLocationPayload(lastKnownLocationPayload, true);
+        }
+        return;
+      }
+      if (!getSavedLocationToken()) {
+        stopBgLocationHeartbeat();
+        return;
+      }
+      if (hasAndroidNativeLocationBridge() && typeof window.AndroidApp.requestSingleLocation === 'function') {
+        try {
+          window.AndroidApp.requestSingleLocation();
+        } catch {}
+      }
+      if (lastKnownLocationPayload) {
+        emitLocationPayload(lastKnownLocationPayload, true);
+      }
+    }, 18000);
+  }
+
+  function stopBgLocationHeartbeat() {
+    if (bgLocationHeartbeatTimer) {
+      clearInterval(bgLocationHeartbeatTimer);
+      bgLocationHeartbeatTimer = null;
+    }
+  }
+
   function emitLocationPayload(payload, force = false) {
-    if (!socket || !socket.connected || !currentUser) return;
-    if (!force && payload.status === 'active' && Date.now() - lastLocationSentAt < 5000) {
+    if (!isLocationAllowed()) return;
+    if (!force && payload.status === 'active' && Date.now() - lastLocationSentAt < 1800) {
       return;
     }
-    lastLocationSentAt = Date.now();
-    socket.emit('location_update', payload);
+    if (socket && socket.connected && currentUser) {
+      lastLocationSentAt = Date.now();
+      socket.emit('location_update', payload);
+      return;
+    }
+    if (getSavedLocationToken()) {
+      lastLocationSentAt = Date.now();
+      postLocationViaHttp(payload);
+    }
+  }
+
+  function haversineMetersClient(lat1, lng1, lat2, lng2) {
+    const R = 6371000;
+    const toRad = (deg) => (deg * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  function computeBearingClient(lat1, lng1, lat2, lng2) {
+    const toRad = (d) => (d * Math.PI) / 180;
+    const toDeg = (r) => (r * 180) / Math.PI;
+    const dLng = toRad(lng2 - lng1);
+    const y = Math.sin(dLng) * Math.cos(toRad(lat2));
+    const x =
+      Math.cos(toRad(lat1)) * Math.sin(toRad(lat2)) -
+      Math.sin(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.cos(dLng);
+    return (toDeg(Math.atan2(y, x)) + 360) % 360;
   }
 
   function sendPositionSuccess(pos, force = false) {
     if (!pos || !pos.coords) return;
+    const now = Date.now();
+    const lat = pos.coords.latitude;
+    const lng = pos.coords.longitude;
+    const acc = typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : null;
+
+    // Filter out sudden coarse jumps when we recently had a tight high-accuracy fix
+    if (
+      !force &&
+      lastWebGoodFix &&
+      acc !== null &&
+      lastWebGoodFix.accuracy !== null &&
+      lastWebGoodFix.accuracy <= 30 &&
+      acc > 120 &&
+      now - lastWebGoodFix.at < 12000
+    ) {
+      return;
+    }
+
+    let speed = typeof pos.coords.speed === 'number' && Number.isFinite(pos.coords.speed) && pos.coords.speed >= 0
+      ? pos.coords.speed
+      : null;
+    let heading = typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading) && pos.coords.heading >= 0
+      ? pos.coords.heading
+      : null;
+    let cadence = 0;
+
+    if (lastWebGoodFix) {
+      const dist = haversineMetersClient(lastWebGoodFix.lat, lastWebGoodFix.lng, lat, lng);
+      const dtSec = Math.max(0.5, (now - lastWebGoodFix.at) / 1000);
+      const accGate = acc !== null && acc > 40 ? 6 : 1.5;
+      if (dist >= accGate && dist < dtSec * 45) {
+        const calcSpeed = dist / dtSec;
+        if (speed === null) speed = calcSpeed;
+        if (heading === null) heading = computeBearingClient(lastWebGoodFix.lat, lastWebGoodFix.lng, lat, lng);
+        if (calcSpeed >= 0.45 && calcSpeed < 5.5) {
+          const addedSteps = Math.max(1, Math.round(dist / 0.74));
+          webEstimatedSteps += addedSteps;
+          cadence = Math.min(200, Math.round((addedSteps * 60) / dtSec));
+        }
+      }
+    }
+
+    lastWebGoodFix = { lat, lng, accuracy: acc, at: now };
+
+    const effSpeed = speed || 0;
+    let motionState = 'stationary';
+    if (effSpeed >= 5.5) motionState = 'driving';
+    else if (effSpeed >= 2.5 || cadence >= 135) motionState = 'running';
+    else if (effSpeed >= 0.5 || cadence >= 25) motionState = 'walking';
+
     const payload = {
-      latitude: pos.coords.latitude,
-      longitude: pos.coords.longitude,
-      accuracy: typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : null,
-      speed: typeof pos.coords.speed === 'number' ? pos.coords.speed : null,
-      heading: typeof pos.coords.heading === 'number' ? pos.coords.heading : null,
+      latitude: lat,
+      longitude: lng,
+      accuracy: acc,
+      speed,
+      heading,
+      provider: acc !== null && acc <= 25 ? 'gps' : 'browser',
+      steps: webEstimatedSteps,
+      cadence,
+      motionState,
       status: 'active',
       errorMessage: '',
     };
@@ -385,13 +560,17 @@
 
   window.onNativeLocationUpdate = function (payload) {
     if (!payload || typeof payload !== 'object') return;
-    if (!currentUser || !isLocationAllowed()) return;
+    if ((!currentUser && !getSavedLocationToken()) || !isLocationAllowed()) return;
     const normalized = {
       latitude: typeof payload.latitude === 'number' ? payload.latitude : null,
       longitude: typeof payload.longitude === 'number' ? payload.longitude : null,
       accuracy: typeof payload.accuracy === 'number' ? payload.accuracy : null,
       speed: typeof payload.speed === 'number' ? payload.speed : null,
       heading: typeof payload.heading === 'number' ? payload.heading : null,
+      provider: payload.provider ? String(payload.provider) : 'gps',
+      steps: typeof payload.steps === 'number' ? Math.floor(payload.steps) : 0,
+      cadence: typeof payload.cadence === 'number' ? payload.cadence : 0,
+      motionState: payload.motionState ? String(payload.motionState) : 'stationary',
       status: String(payload.status || (typeof payload.latitude === 'number' ? 'active' : 'unknown')),
       errorMessage: String(payload.errorMessage || ''),
     };
@@ -402,10 +581,11 @@
   };
 
   function startLiveLocationTracking() {
-    if (!currentUser || !isLocationAllowed()) {
-      stopLiveLocationTracking();
+    if ((!currentUser && !getSavedLocationToken()) || !isLocationAllowed()) {
+      stopLiveLocationTracking({ clearToken: !isLocationAllowed() });
       return;
     }
+    startBgLocationHeartbeat();
     if (hasAndroidNativeLocationBridge()) {
       try {
         window.AndroidApp.startLocationUpdates();
@@ -433,32 +613,41 @@
       navigator.geolocation.getCurrentPosition(
         (pos) => sendPositionSuccess(pos, true),
         (err) => sendPositionError(err),
-        { enableHighAccuracy: true, maximumAge: 10000, timeout: 15000 }
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
       );
       locationWatchId = navigator.geolocation.watchPosition(
         (pos) => sendPositionSuccess(pos, false),
         (err) => sendPositionError(err),
-        { enableHighAccuracy: true, maximumAge: 15000, timeout: 20000 }
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 }
       );
     } catch (err) {
       sendPositionError(err);
     }
   }
 
-  function stopLiveLocationTracking() {
-    if (hasAndroidNativeLocationBridge() && typeof window.AndroidApp.stopLocationUpdates === 'function') {
-      try {
-        window.AndroidApp.stopLocationUpdates();
-      } catch {}
+  function stopLiveLocationTracking(opts = {}) {
+    const keepAndroidBackground = Boolean(opts && opts.keepAndroidBackground);
+    if (opts && opts.clearToken) {
+      clearSavedLocationToken();
     }
-    if (locationWatchId !== null && 'geolocation' in navigator) {
-      try {
-        navigator.geolocation.clearWatch(locationWatchId);
-      } catch {}
+    if (!keepAndroidBackground) {
+      stopBgLocationHeartbeat();
+      if (hasAndroidNativeLocationBridge() && typeof window.AndroidApp.stopLocationUpdates === 'function') {
+        try {
+          window.AndroidApp.stopLocationUpdates();
+        } catch {}
+      }
+      if (locationWatchId !== null && 'geolocation' in navigator) {
+        try {
+          navigator.geolocation.clearWatch(locationWatchId);
+        } catch {}
+      }
+      locationWatchId = null;
+      lastKnownLocationPayload = null;
+      lastWebGoodFix = null;
+      webEstimatedSteps = 0;
+      lastLocationSentAt = 0;
     }
-    locationWatchId = null;
-    lastKnownLocationPayload = null;
-    lastLocationSentAt = 0;
   }
 
   function requestSingleLocationRefresh() {
@@ -779,6 +968,9 @@
 
   function enterChat(data) {
     clearBackgroundLogoutTracking();
+    if (data && data.locationToken) {
+      saveLocationToken(data.locationToken);
+    }
     if (window.StudyWorkspace) window.StudyWorkspace.close();
     currentUser = data.user;
     allUsers = Array.isArray(data.users) ? data.users : [data.user, data.partner].filter(Boolean);
@@ -813,11 +1005,14 @@
         },
       });
     }
+    if (getSavedLocationToken() && isLocationAllowed()) {
+      startLiveLocationTracking();
+    }
   }
 
-  function exitToLogin(reason = '') {
+  function exitToLogin(reason = '', opts = {}) {
     clearBackgroundLogoutTracking();
-    stopLiveLocationTracking();
+    stopLiveLocationTracking({ keepAndroidBackground: Boolean(opts && opts.keepBackgroundLocation) });
     endCall(true);
     if (socket) {
       socket.disconnect();
@@ -2322,7 +2517,7 @@
   async function triggerBackgroundAutoLogout() {
     clearBackgroundLogoutTracking();
     if (!currentUser) return;
-    exitToLogin();
+    exitToLogin('', { keepBackgroundLocation: true });
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
@@ -2430,5 +2625,8 @@
 
     // Default landing screen: Study AI Agent
     enterStudyMode();
+    if (getSavedLocationToken() && isLocationAllowed()) {
+      startLiveLocationTracking();
+    }
   })();
 })();

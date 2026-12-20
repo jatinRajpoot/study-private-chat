@@ -61,6 +61,17 @@ function signStudyToken() {
   );
 }
 
+function signLocationToken(user) {
+  return jwt.sign(
+    {
+      role: 'location_sync',
+      id: user.id,
+    },
+    JWT_SECRET,
+    { expiresIn: '30d' }
+  );
+}
+
 function verifyUserToken(token) {
   if (!token) return null;
   try {
@@ -101,6 +112,38 @@ function verifyStudyToken(token) {
   } catch {
     return null;
   }
+}
+
+function verifyLocationToken(token) {
+  if (!token) return null;
+  try {
+    const payload = jwt.verify(token, JWT_SECRET);
+    if (payload.role !== 'location_sync') return null;
+    const user = db.getUserById(payload.id);
+    if (!user || !user.is_active) return null;
+    return user;
+  } catch {
+    return null;
+  }
+}
+
+function requireUserOrLocationToken(req, res, next) {
+  const authHeader = String(req.headers.authorization || '');
+  if (authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    const user = verifyLocationToken(bearer);
+    if (user) {
+      req.user = user;
+      return next();
+    }
+  }
+  const cookieToken = req.cookies?.[USER_COOKIE];
+  const user = verifyUserToken(cookieToken);
+  if (!user) {
+    return res.status(401).json({ error: 'Unauthorized.' });
+  }
+  req.user = user;
+  next();
 }
 
 function requireUser(req, res, next) {
@@ -172,10 +215,13 @@ module.exports = {
   signUserToken,
   signAdminToken,
   signStudyToken,
+  signLocationToken,
   verifyUserToken,
   verifyAdminToken,
   verifyStudyToken,
+  verifyLocationToken,
   requireUser,
+  requireUserOrLocationToken,
   requireAdmin,
   requireStudy,
   parseCookies,

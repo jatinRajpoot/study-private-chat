@@ -222,12 +222,14 @@
               </p>
             </div>
             <div id="locationMapFrameWrap" class="location-map-wrap hidden">
-              <iframe
-                id="locationMapIframe"
-                title="Live User Location Map"
-                loading="lazy"
-                referrerpolicy="no-referrer"
-              ></iframe>
+              <canvas id="locationTrailCanvas" aria-label="Live User Movement and Footsteps Map"></canvas>
+              <div id="mapMotionHud" class="map-motion-hud">🧍 Stationary</div>
+              <div class="map-controls">
+                <button id="mapZoomInBtn" type="button" class="map-ctrl-btn" title="Zoom in">+</button>
+                <button id="mapZoomOutBtn" type="button" class="map-ctrl-btn" title="Zoom out">−</button>
+                <button id="mapRecenterBtn" type="button" class="map-ctrl-btn" title="Recenter & Auto-follow">🎯</button>
+              </div>
+              <div class="map-attribution">© OpenStreetMap contributors</div>
             </div>
             <div id="selectedLocationMeta" class="location-meta-bar hidden"></div>
           </div>

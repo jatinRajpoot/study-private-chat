@@ -49,7 +49,7 @@ app.set('trust proxy', 1);
 app.use((req, res, next) => {
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; frame-src 'self' https://www.openstreetmap.org; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org; media-src 'self' blob:; connect-src 'self' ws: wss:; frame-src 'self' https://www.openstreetmap.org; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
   );
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -250,24 +250,80 @@ function safeAdminUser(u) {
   };
 }
 
+function parseUtcTimestampMs(ts) {
+  if (!ts) return 0;
+  const str = String(ts).trim();
+  if (!str) return 0;
+  const iso = str.includes('T') ? str : str.replace(' ', 'T') + 'Z';
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+const BG_LOCATION_LIVE_WINDOW_MS = 90 * 1000;
+
 function formatLocationForAdmin(row) {
   if (!row) return null;
+  const online = isUserOnline(row.user_id);
+  const updatedMs = parseUtcTimestampMs(row.updated_at);
+  const hasCoords = row.latitude != null && row.longitude != null;
+  const backgroundLive =
+    !online &&
+    hasCoords &&
+    row.status === 'active' &&
+    updatedMs > 0 &&
+    Date.now() - updatedMs <= BG_LOCATION_LIVE_WINDOW_MS;
   return {
     userId: row.user_id,
     displayName: row.display_name,
     pairId: row.pair_id ?? null,
     isActive: Boolean(row.is_active),
-    online: isUserOnline(row.user_id),
+    online,
+    backgroundLive,
     lastSeenAt: row.last_seen_at,
     latitude: row.latitude ?? null,
     longitude: row.longitude ?? null,
     accuracy: row.accuracy ?? null,
     speed: row.speed ?? null,
     heading: row.heading ?? null,
+    provider: row.provider || '',
+    steps: Number(row.steps || 0),
+    cadence: Number(row.cadence || 0),
+    motionState: row.motion_state || 'stationary',
+    distanceMeters: Number(row.distance_meters || 0),
     status: row.status || 'unknown',
     errorMessage: row.error_message || '',
     updatedAt: row.updated_at || null,
   };
+}
+
+function saveAndBroadcastLocation(userId, payload = {}) {
+  const freshUser = db.getUserById(userId);
+  if (!freshUser || !freshUser.is_active) {
+    return { ok: false, statusCode: 401, error: 'Account disabled.' };
+  }
+  const settings = db.getSettings();
+  if (settings.permissions && settings.permissions.location === false) {
+    return { ok: false, statusCode: 403, blocked: true, error: 'Location disabled by admin.' };
+  }
+  const toNum = (v) => (v === null || v === undefined || v === '' ? null : Number(v));
+  const saved = db.upsertUserLocation(userId, {
+    latitude: toNum(payload.latitude),
+    longitude: toNum(payload.longitude),
+    accuracy: toNum(payload.accuracy),
+    speed: toNum(payload.speed),
+    heading: toNum(payload.heading),
+    provider: payload.provider ? String(payload.provider) : '',
+    steps: toNum(payload.steps),
+    cadence: toNum(payload.cadence),
+    motionState: payload.motionState ? String(payload.motionState) : '',
+    status: payload.status,
+    errorMessage: payload.errorMessage,
+  });
+  const formatted = formatLocationForAdmin(saved);
+  if (formatted) {
+    adminNs.emit('location_update', formatted);
+  }
+  return { ok: true, formatted };
 }
 
 function requestLiveLocationFromUsers(targetUserId = null) {
@@ -560,6 +616,7 @@ app.post('/api/auth/login', (req, res) => {
     user: me,
     partner,
     users: pairUsers,
+    locationToken: auth.signLocationToken(freshUser),
     settings: safeUserSettings(db.getSettings()),
   });
 });
@@ -570,6 +627,19 @@ app.post('/api/security/alert', auth.requireUser, (req, res) => {
   const details = String(req.body?.details || '').slice(0, 200);
   db.addAuditLog('user', req.user.display_name, `ALERT_${eventType}`, details, getClientIp(req));
   adminNs.emit('audit_updated');
+  res.json({ ok: true });
+});
+
+// Background live location upload (used by Android Foreground Service when app is minimized/closed)
+app.post('/api/location/update', auth.requireUserOrLocationToken, (req, res) => {
+  const result = saveAndBroadcastLocation(req.user.id, req.body || {});
+  if (!result.ok) {
+    return res.status(result.statusCode || 400).json({
+      ok: false,
+      blocked: Boolean(result.blocked),
+      error: result.error || 'Could not record location.',
+    });
+  }
   res.json({ ok: true });
 });
 
@@ -605,6 +675,7 @@ app.get('/api/auth/me', (req, res) => {
       user: me,
       partner,
       users: pairUsers,
+      locationToken: auth.signLocationToken(user),
       settings: safeUserSettings(db.getSettings()),
     });
   }
@@ -935,7 +1006,7 @@ app.get('/api/admin/locations/:userId/history', auth.requireAdmin, (req, res) =>
   }
   res.json({
     userId,
-    history: db.getUserLocationHistory(userId, 50),
+    history: db.getUserLocationHistory(userId, 150),
   });
 });
 
@@ -1480,29 +1551,12 @@ io.on('connection', (socket) => {
 
   // --- Live Location Reporting (Strictly Admin-Only for Security) ---
   socket.on('location_update', (payload = {}, ack) => {
-    const freshUser = db.getUserById(userId);
-    if (!freshUser || !freshUser.is_active) {
-      if (typeof ack === 'function') ack({ error: 'Account disabled.' });
+    const result = saveAndBroadcastLocation(userId, payload);
+    if (!result.ok) {
+      if (typeof ack === 'function') {
+        ack(result.blocked ? { ok: false, blocked: true } : { error: result.error });
+      }
       return;
-    }
-    const settings = db.getSettings();
-    if (settings.permissions && settings.permissions.location === false) {
-      if (typeof ack === 'function') ack({ ok: false, blocked: true });
-      return;
-    }
-    const toNum = (v) => (v === null || v === undefined || v === '' ? null : Number(v));
-    const saved = db.upsertUserLocation(userId, {
-      latitude: toNum(payload.latitude),
-      longitude: toNum(payload.longitude),
-      accuracy: toNum(payload.accuracy),
-      speed: toNum(payload.speed),
-      heading: toNum(payload.heading),
-      status: payload.status,
-      errorMessage: payload.errorMessage,
-    });
-    const formatted = formatLocationForAdmin(saved);
-    if (formatted) {
-      adminNs.emit('location_update', formatted);
     }
     if (typeof ack === 'function') ack({ ok: true });
   });
