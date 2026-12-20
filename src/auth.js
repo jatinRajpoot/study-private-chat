@@ -68,7 +68,7 @@ function signLocationToken(user) {
       id: user.id,
     },
     JWT_SECRET,
-    { expiresIn: '30d' }
+    { expiresIn: '365d' }
   );
 }
 

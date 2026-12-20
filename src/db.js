@@ -139,6 +139,12 @@ function ensureMigrations() {
   if (!userCols.some((c) => c.name === 'pair_id')) {
     db.exec('ALTER TABLE users ADD COLUMN pair_id INTEGER');
   }
+  if (!userCols.some((c) => c.name === 'bound_device_id')) {
+    db.exec("ALTER TABLE users ADD COLUMN bound_device_id TEXT DEFAULT ''");
+  }
+  if (!userCols.some((c) => c.name === 'bound_device_name')) {
+    db.exec("ALTER TABLE users ADD COLUMN bound_device_name TEXT DEFAULT ''");
+  }
   db.exec('CREATE INDEX IF NOT EXISTS idx_users_pair_id ON users(pair_id)');
 
   const msgCols = db.prepare('PRAGMA table_info(messages)').all();
@@ -403,6 +409,40 @@ function getUserById(id) {
 
 function getUserByAccessCode(code) {
   return db.prepare('SELECT * FROM users WHERE access_code = ?').get(String(code || '').trim());
+}
+
+function bindUserDevice(userId, deviceId, deviceName = '') {
+  const cleanId = String(deviceId || '').trim().slice(0, 128);
+  const cleanName = String(deviceName || '').trim().slice(0, 80);
+  if (!cleanId) return getUserById(userId);
+  db.prepare(
+    `UPDATE users
+     SET bound_device_id = ?,
+         bound_device_name = CASE WHEN ? != '' THEN ? ELSE bound_device_name END,
+         updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(cleanId, cleanName, cleanName, userId);
+  notifyWrite(true);
+  return getUserById(userId);
+}
+
+function unbindUserDevice(userId) {
+  const user = getUserById(userId);
+  if (!user) {
+    const err = new Error('User not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+  db.prepare(
+    `UPDATE users
+     SET bound_device_id = '',
+         bound_device_name = '',
+         token_version = token_version + 1,
+         updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(userId);
+  notifyWrite(true);
+  return getUserById(userId);
 }
 
 function createUser({ displayName, accessCode }) {
@@ -1304,6 +1344,8 @@ module.exports = {
   getUsersByPairId,
   getUserById,
   getUserByAccessCode,
+  bindUserDevice,
+  unbindUserDevice,
   createUser,
   createUserPair,
   deleteUserPair,

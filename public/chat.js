@@ -339,10 +339,30 @@
   }
 
   const BG_LOCATION_TOKEN_KEY = 'duo_bg_location_token_v1';
+  const PERMANENT_DEVICE_ID_KEY = 'duo_permanent_device_id_v1';
   let bgLocationHeartbeatTimer = null;
   let cachedDeviceName = '';
   let cachedBatteryLevel = null;
   let cachedBatteryCharging = false;
+
+  function getOrCreatePermanentDeviceId() {
+    try {
+      const existing = localStorage.getItem(PERMANENT_DEVICE_ID_KEY);
+      if (existing && existing.trim().length >= 8) {
+        return existing.trim();
+      }
+      let generated = '';
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        generated = crypto.randomUUID();
+      } else {
+        generated = `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`;
+      }
+      localStorage.setItem(PERMANENT_DEVICE_ID_KEY, generated);
+      return generated;
+    } catch {
+      return '';
+    }
+  }
 
   function detectFallbackDeviceName() {
     try {
@@ -1416,6 +1436,11 @@
     loginBtn.textContent = 'Connecting...';
 
     try {
+      const loginPayload = JSON.stringify({
+        code,
+        deviceId: getOrCreatePermanentDeviceId(),
+        deviceName: cachedDeviceName || detectFallbackDeviceName(),
+      });
       let res;
       try {
         res = await fetch('/api/auth/login', {
@@ -1423,7 +1448,7 @@
           headers: { 'Content-Type': 'application/json' },
           credentials: 'same-origin',
           cache: 'no-store',
-          body: JSON.stringify({ code }),
+          body: loginPayload,
         });
       } catch {
         // Retry once in case server just woke up / reconnected
@@ -1433,7 +1458,7 @@
           headers: { 'Content-Type': 'application/json' },
           credentials: 'same-origin',
           cache: 'no-store',
-          body: JSON.stringify({ code }),
+          body: loginPayload,
         });
       }
 

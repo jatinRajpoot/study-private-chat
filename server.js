@@ -379,6 +379,8 @@ function safeAdminUser(u) {
   return {
     ...safePublicUser(u),
     accessCode: u.access_code || '',
+    deviceLocked: Boolean(u.bound_device_id),
+    boundDeviceName: u.bound_device_name || '',
   };
 }
 
@@ -701,6 +703,8 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   const code = String(req.body?.code || '').trim();
+  const deviceId = String(req.body?.deviceId || '').trim().slice(0, 128);
+  const deviceName = String(req.body?.deviceName || '').trim().slice(0, 80);
 
   if (!db.isValidCode(code)) {
     return res.status(400).json({ error: 'Please enter a valid 4-digit code.' });
@@ -743,6 +747,36 @@ app.post('/api/auth/login', (req, res) => {
   clearLoginFailures(rlKey);
 
   // Enforce single active session: invalidate any previous session for this user
+  // Enforce permanent single-device lock per access code
+  const existingBoundId = String(user.bound_device_id || '').trim();
+  if (existingBoundId) {
+    if (!deviceId || existingBoundId !== deviceId) {
+      db.addAuditLog(
+        'user',
+        user.display_name,
+        'LOGIN_DEVICE_BLOCKED',
+        `Blocked login from ${deviceName || 'another device'} (locked to ${user.bound_device_name || 'bound device'})`,
+        ip
+      );
+      adminNs.emit('audit_updated');
+      return res.status(403).json({
+        error: 'This code is permanently locked to another device. Contact admin to unlock.',
+      });
+    }
+    if (deviceName && deviceName !== user.bound_device_name) {
+      db.bindUserDevice(user.id, existingBoundId, deviceName);
+    }
+  } else if (deviceId) {
+    db.bindUserDevice(user.id, deviceId, deviceName);
+    db.addAuditLog(
+      'user',
+      user.display_name,
+      'DEVICE_BOUND',
+      `Code permanently locked to ${deviceName || 'this device'}`,
+      ip
+    );
+  }
+
   const freshUser = db.revokeUserSessions(user.id);
   disconnectUserSockets(freshUser.id, 'Logged in from another device/tab. Previous session closed.');
 
@@ -1382,6 +1416,25 @@ app.patch('/api/admin/users/:id', auth.requireAdmin, (req, res) => {
 });
 
 // Force logout a user
+app.post('/api/admin/users/:id/unbind-device', auth.requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  try {
+    const user = db.unbindUserDevice(id);
+    disconnectUserSockets(user.id, 'Your device lock was reset by the admin. Please log in again.');
+    db.addAuditLog(
+      'admin',
+      req.admin.username,
+      'DEVICE_UNBOUND',
+      `Unlocked device binding for "${user.display_name}"`,
+      getClientIp(req)
+    );
+    adminNs.emit('audit_updated');
+    res.json({ ok: true, user: safeAdminUser(user) });
+  } catch (err) {
+    res.status(err.statusCode || 400).json({ error: err.message });
+  }
+});
+
 app.post('/api/admin/users/:id/force-logout', auth.requireAdmin, (req, res) => {
   const id = Number(req.params.id);
   try {

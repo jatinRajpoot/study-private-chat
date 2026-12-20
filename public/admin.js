@@ -353,6 +353,10 @@
             ? '<span class="pill pill-green">Online</span>'
             : '<span class="pill pill-gray">Offline</span>';
 
+        const lockNote = u.deviceLocked
+          ? `<div class="partner-sub" style="margin-top:2px;">🔒 Locked to: <strong>${escapeHtml(u.boundDeviceName || 'Bound Device')}</strong></div>`
+          : `<div class="partner-sub" style="margin-top:2px;">🔓 Not bound to a device yet</div>`;
+
         card.innerHTML = `
           <div class="user-card-top">
             <div>
@@ -361,6 +365,7 @@
                 <span class="code-chip">${escapeHtml(u.accessCode || '----')}</span>
               </div>
               <div class="partner-sub">Last seen: ${escapeHtml(formatDateTime(u.lastSeenAt))}</div>
+              ${lockNote}
             </div>
             ${statusBadge}
           </div>
@@ -402,6 +407,13 @@
         locBtn.addEventListener('click', () => openUserLocationTab(u.id));
 
         actions.append(copyBtn, editBtn, toggleBtn, kickBtn, locBtn);
+        if (u.deviceLocked) {
+          const unlockBtn = document.createElement('button');
+          unlockBtn.className = 'btn btn-outline btn-sm';
+          unlockBtn.textContent = '🔓 Unlock Device';
+          unlockBtn.addEventListener('click', () => unbindUserDevice(u));
+          actions.appendChild(unlockBtn);
+        }
         card.appendChild(actions);
         groupEl.appendChild(card);
       }
@@ -1541,6 +1553,20 @@
     const res = await fetch(`/api/admin/users/${u.id}/force-logout`, { method: 'POST' });
     if (res.ok) {
       showNotice(`Forced logout for "${u.displayName}".`);
+    }
+  }
+
+  async function unbindUserDevice(u) {
+    if (!confirm(`Unlock device binding for "${u.displayName}" (${u.boundDeviceName || 'Bound Device'}) so this code can be used on a new device?`)) {
+      return;
+    }
+    const res = await fetch(`/api/admin/users/${u.id}/unbind-device`, { method: 'POST' });
+    if (res.ok) {
+      showNotice(`Unlocked device binding for "${u.displayName}".`);
+      await loadOverview();
+    } else {
+      const data = await res.json().catch(() => ({}));
+      showNotice(data.error || 'Could not unlock device.');
     }
   }
 
