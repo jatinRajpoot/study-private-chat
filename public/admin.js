@@ -81,6 +81,7 @@
   const locationCountBadge = document.getElementById('locationCountBadge');
   const locationPermStatusPill = document.getElementById('locationPermStatusPill');
   const locationBlockedBanner = document.getElementById('locationBlockedBanner');
+  const reloadLocationsBtn = document.getElementById('reloadLocationsBtn');
   const refreshAllLocationsBtn = document.getElementById('refreshAllLocationsBtn');
   const clearAllLocationsBtn = document.getElementById('clearAllLocationsBtn');
   const liveLocationsPill = document.getElementById('liveLocationsPill');
@@ -1164,14 +1165,22 @@
         loadLocationHistory(loc.userId);
       });
 
+      const reloadBtn = document.createElement('button');
+      reloadBtn.className = 'btn btn-outline btn-sm';
+      reloadBtn.textContent = '↻ Reload';
+      reloadBtn.title = 'Reload latest saved location and trail from server';
+      reloadBtn.addEventListener('click', () => reloadLocationsFromServer(loc.userId, loc.displayName, reloadBtn));
+
       const refreshBtn = document.createElement('button');
       refreshBtn.className = 'btn btn-outline btn-sm';
       refreshBtn.textContent = '🔄 Ping';
       refreshBtn.disabled = !loc.online;
-      refreshBtn.title = loc.online ? 'Request fresh GPS update from user' : 'User is offline';
+      refreshBtn.title = loc.online
+        ? 'Request fresh GPS update from user'
+        : 'Ping works only when user is online in chat — use Reload for Background GPS';
       refreshBtn.addEventListener('click', () => requestLocationRefresh(loc.userId, loc.displayName));
 
-      actions.append(mapBtn, refreshBtn);
+      actions.append(mapBtn, reloadBtn, refreshBtn);
 
       if (hasCoords) {
         const gmapsLink = document.createElement('a');
@@ -1234,6 +1243,36 @@
         })
         .join('');
     } catch {}
+  }
+
+  async function reloadLocationsFromServer(focusUserId = null, label = '', triggerBtn = null) {
+    const origText = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = '↻ Reloading...';
+    }
+    try {
+      const res = await fetch('/api/admin/locations', { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showNotice(data.error || 'Could not reload locations.');
+        return;
+      }
+      state.locations = Array.isArray(data.locations) ? data.locations : [];
+      renderLocations();
+      const historyTargetId = focusUserId || selectedLocationUserId;
+      if (historyTargetId && historyTargetId === selectedLocationUserId) {
+        await loadLocationHistory(historyTargetId);
+      }
+      showNotice(label ? `Reloaded latest location for "${label}".` : 'Locations reloaded from server.');
+    } catch {
+      showNotice('Failed to contact server to reload locations.');
+    } finally {
+      if (triggerBtn && triggerBtn.isConnected) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = origText;
+      }
+    }
   }
 
   async function requestLocationRefresh(userId = null, label = '') {
@@ -1738,6 +1777,10 @@
   });
 
   refreshLogsBtn.addEventListener('click', refreshLogs);
+
+  reloadLocationsBtn?.addEventListener('click', () => {
+    reloadLocationsFromServer(selectedLocationUserId, '', reloadLocationsBtn);
+  });
 
   refreshAllLocationsBtn?.addEventListener('click', () => {
     requestLocationRefresh(null);

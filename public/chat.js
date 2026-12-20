@@ -689,6 +689,12 @@
     }
     startBgLocationHeartbeat();
     if (hasAndroidNativeLocationBridge()) {
+      const savedToken = getSavedLocationToken();
+      if (savedToken && typeof window.AndroidApp.setLocationToken === 'function') {
+        try {
+          window.AndroidApp.setLocationToken(savedToken);
+        } catch {}
+      }
       // Never invoke startLocationUpdates while document is hidden/backgrounded,
       // otherwise MainActivity would flip BackgroundLocationService back to foreground mode.
       if (!document.hidden) {
@@ -1514,7 +1520,7 @@
       // Proceed to local logout even if network fails
     } finally {
       logoutBtn.disabled = false;
-      exitToLogin();
+      exitToLogin('', { keepBackgroundLocation: true });
     }
   });
 
