@@ -1,7 +1,54 @@
 /* ============================================================
-   TWO-SHADE THEME SYSTEM — SKY BLUE & SKY GREEN
+   THEME SYSTEM — DARK (DEFAULT), SKY BLUE & SKY GREEN
    ============================================================ */
 :root,
+[data-theme="dark"] {
+  --bg: #0b0f19;
+  --bg-shade-1: #131c31;
+  --bg-shade-2: #0f1626;
+  --surface: #111827;
+  --surface-2: #182235;
+  --surface-3: #1f2c44;
+  --header-bg: rgba(17, 24, 39, 0.9);
+  --border: #25334d;
+  --border-strong: #374b6e;
+  --text: #f1f5f9;
+  --text-muted: #94a3b8;
+  --primary: #6366f1;
+  --primary-2: #818cf8;
+  --primary-hover: #4f46e5;
+  --primary-soft: rgba(99, 102, 241, 0.18);
+  --primary-soft-2: rgba(129, 140, 248, 0.25);
+  --primary-border: rgba(129, 140, 248, 0.42);
+  --accent-text: #a5b4fc;
+  --accent-grad: linear-gradient(135deg, #6366f1 0%, #3b82f6 100%);
+  --accent-grad-hover: linear-gradient(135deg, #4f46e5 0%, #2563eb 100%);
+  --danger: #f43f5e;
+  --danger-hover: #e11d48;
+  --danger-soft: rgba(244, 63, 94, 0.16);
+  --danger-border: rgba(244, 63, 94, 0.38);
+  --danger-text: #fda4af;
+  --success: #10b981;
+  --success-soft: rgba(16, 185, 129, 0.16);
+  --success-text: #6ee7b7;
+  --warning: #f59e0b;
+  --warning-soft: rgba(245, 158, 11, 0.16);
+  --warning-border: rgba(245, 158, 11, 0.38);
+  --warning-text: #fcd34d;
+  --bubble-me: linear-gradient(135deg, #6366f1 0%, #3b82f6 100%);
+  --bubble-me-text: #ffffff;
+  --bubble-them: #182235;
+  --bubble-them-text: #f1f5f9;
+  --code-bg: #1e293b;
+  --code-text: #c7d2fe;
+  --pre-bg: #070b14;
+  --pre-text: #e2e8f0;
+  --ring: rgba(99, 102, 241, 0.32);
+  --radius: 16px;
+  --shadow: 0 16px 40px rgba(0, 0, 0, 0.45), 0 4px 12px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.3);
+}
+
 [data-theme="sky-blue"] {
   --bg: #eaf5ff;
   --bg-shade-1: #d4ecff;
@@ -186,6 +233,10 @@ body {
   border-radius: 50%;
   flex-shrink: 0;
   box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.65);
+}
+
+.theme-dot-dark {
+  background: linear-gradient(135deg, #1e293b 0%, #6366f1 100%);
 }
 
 .theme-dot-blue {

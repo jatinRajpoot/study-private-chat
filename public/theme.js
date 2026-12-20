@@ -1,6 +1,11 @@
 (() => {
-  const STORAGE_KEY = 'app_color_theme_v1';
+  const STORAGE_KEY = 'app_color_theme_v2';
+  const DEFAULT_THEME = 'dark';
   const THEMES = {
+    dark: {
+      label: 'Dark',
+      metaColor: '#0b0f19',
+    },
     'sky-blue': {
       label: 'Sky Blue',
       metaColor: '#0284c7',
@@ -16,11 +21,11 @@
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved && THEMES[saved]) return saved;
     } catch (_e) {}
-    return 'sky-blue';
+    return DEFAULT_THEME;
   }
 
   function applyTheme(themeName, persist = true) {
-    const next = THEMES[themeName] ? themeName : 'sky-blue';
+    const next = THEMES[themeName] ? themeName : DEFAULT_THEME;
     document.documentElement.setAttribute('data-theme', next);
 
     const meta = document.querySelector('meta[name="theme-color"]');
@@ -76,11 +81,13 @@
   });
 
   window.AppTheme = {
-    get: () => document.documentElement.getAttribute('data-theme') || 'sky-blue',
+    get: () => document.documentElement.getAttribute('data-theme') || DEFAULT_THEME,
     set: (name) => applyTheme(name, true),
     toggle: () => {
-      const cur = document.documentElement.getAttribute('data-theme') || 'sky-blue';
-      applyTheme(cur === 'sky-blue' ? 'sky-green' : 'sky-blue', true);
+      const order = ['dark', 'sky-blue', 'sky-green'];
+      const cur = document.documentElement.getAttribute('data-theme') || DEFAULT_THEME;
+      const next = order[(order.indexOf(cur) + 1) % order.length];
+      applyTheme(next, true);
     },
   };
 })();
