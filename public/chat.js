@@ -340,6 +340,74 @@
 
   const BG_LOCATION_TOKEN_KEY = 'duo_bg_location_token_v1';
   let bgLocationHeartbeatTimer = null;
+  let cachedDeviceName = '';
+  let cachedBatteryLevel = null;
+  let cachedBatteryCharging = false;
+
+  function detectFallbackDeviceName() {
+    try {
+      const ua = navigator.userAgent || '';
+      const androidMatch = ua.match(/Android\s+[^;)]+;\s*([^;)]+?)(?:\s+Build\/|[;)])/i);
+      if (androidMatch && androidMatch[1] && androidMatch[1].trim().toUpperCase() !== 'K') {
+        return androidMatch[1].trim();
+      }
+      if (/iPhone/i.test(ua)) return 'iPhone';
+      if (/iPad/i.test(ua)) return 'iPad';
+      if (/Android/i.test(ua)) return 'Android Phone';
+      if (/Windows/i.test(ua)) return 'Windows PC';
+      if (/Macintosh|Mac OS/i.test(ua)) return 'Mac';
+      if (/Linux/i.test(ua)) return 'Linux PC';
+    } catch {}
+    return '';
+  }
+
+  (function initDeviceAndBatteryInfo() {
+    cachedDeviceName = detectFallbackDeviceName();
+    try {
+      if (navigator.userAgentData && typeof navigator.userAgentData.getHighEntropyValues === 'function') {
+        navigator.userAgentData
+          .getHighEntropyValues(['model', 'platform'])
+          .then((vals) => {
+            if (vals && vals.model && String(vals.model).trim()) {
+              cachedDeviceName = String(vals.model).trim();
+            } else if (vals && vals.platform && !cachedDeviceName) {
+              cachedDeviceName = String(vals.platform).trim();
+            }
+          })
+          .catch(() => {});
+      }
+    } catch {}
+    try {
+      if (typeof navigator.getBattery === 'function') {
+        navigator
+          .getBattery()
+          .then((batt) => {
+            const sync = () => {
+              if (typeof batt.level === 'number' && Number.isFinite(batt.level)) {
+                cachedBatteryLevel = Math.round(batt.level * 100);
+              }
+              cachedBatteryCharging = Boolean(batt.charging);
+            };
+            sync();
+            batt.addEventListener('levelchange', sync);
+            batt.addEventListener('chargingchange', sync);
+          })
+          .catch(() => {});
+      }
+    } catch {}
+  })();
+
+  function enrichLocationPayload(payload) {
+    const out = { ...payload };
+    if (!out.deviceName && cachedDeviceName) {
+      out.deviceName = cachedDeviceName;
+    }
+    if ((out.batteryLevel === undefined || out.batteryLevel === null) && cachedBatteryLevel !== null) {
+      out.batteryLevel = cachedBatteryLevel;
+      out.batteryCharging = cachedBatteryCharging;
+    }
+    return out;
+  }
 
   function getSavedLocationToken() {
     try {
@@ -443,14 +511,15 @@
     if (!force && payload.status === 'active' && Date.now() - lastLocationSentAt < 1800) {
       return;
     }
+    const enriched = enrichLocationPayload(payload);
     if (socket && socket.connected && currentUser) {
       lastLocationSentAt = Date.now();
-      socket.emit('location_update', payload);
+      socket.emit('location_update', enriched);
       return;
     }
     if (getSavedLocationToken()) {
       lastLocationSentAt = Date.now();
-      postLocationViaHttp(payload);
+      postLocationViaHttp(enriched);
     }
   }
 
@@ -581,6 +650,9 @@
       steps: typeof payload.steps === 'number' ? Math.floor(payload.steps) : 0,
       cadence: typeof payload.cadence === 'number' ? payload.cadence : 0,
       motionState: payload.motionState ? String(payload.motionState) : 'stationary',
+      deviceName: payload.deviceName ? String(payload.deviceName) : '',
+      batteryLevel: typeof payload.batteryLevel === 'number' ? Math.round(payload.batteryLevel) : null,
+      batteryCharging: typeof payload.batteryCharging === 'boolean' ? payload.batteryCharging : undefined,
       status: String(payload.status || (typeof payload.latitude === 'number' ? 'active' : 'unknown')),
       errorMessage: String(payload.errorMessage || ''),
     };
@@ -1396,6 +1468,11 @@
   if (backToStudyBtn) {
     backToStudyBtn.addEventListener('click', () => {
       clearLoginAlert();
+      fetch('/api/auth/study-default', {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      }).catch(() => {});
       enterStudyMode();
     });
   }
@@ -1403,7 +1480,7 @@
   logoutBtn.addEventListener('click', async () => {
     logoutBtn.disabled = true;
     try {
-      await fetch('/api/auth/logout', {
+      await fetch('/api/auth/study-default', {
         method: 'POST',
         credentials: 'same-origin',
         cache: 'no-store',
@@ -2570,7 +2647,7 @@
     if (!currentUser) return;
     exitToLogin('', { keepBackgroundLocation: true });
     try {
-      await fetch('/api/auth/logout', {
+      await fetch('/api/auth/study-default', {
         method: 'POST',
         credentials: 'same-origin',
         cache: 'no-store',
@@ -2632,50 +2709,30 @@
       applySettings();
     } catch {}
 
-    // If the app was left in background/recents for >= 30s and reloaded by OS, force logout first
-    const staleHiddenAt = getSavedHiddenAt();
-    if (staleHiddenAt && Date.now() - staleHiddenAt >= BG_LOGOUT_MS) {
-      clearBackgroundLogoutTracking();
-      try {
-        await fetch('/api/auth/logout', {
-          method: 'POST',
-          credentials: 'same-origin',
-          cache: 'no-store',
-        });
-      } catch {}
-      enterStudyMode();
-      return;
-    }
+    // Always open/refresh into logged-in Study Area by default (never auto-open private chat)
     clearBackgroundLogoutTracking();
 
-    // If opened by clicking a notification (?view=study), go straight to Study Area for security
     const params = new URLSearchParams(window.location.search);
     if (params.get('view') === 'study') {
       try {
         window.history.replaceState({}, '', '/');
       } catch {}
-      enterStudyMode();
-      return;
     }
 
+    let studyData = null;
     try {
-      const res = await fetch('/api/auth/me', {
+      const res = await fetch('/api/auth/study-default', {
+        method: 'POST',
         credentials: 'same-origin',
         cache: 'no-store',
       });
       if (res.ok) {
-        const data = await res.json();
-        if (data.mode === 'study') {
-          enterStudyMode(data);
-        } else {
-          enterChat(data);
-        }
-        return;
+        studyData = await res.json();
       }
     } catch {}
 
-    // Default landing screen: Study AI Agent
-    enterStudyMode();
+    // Default landing screen: logged-in Study Area (Gemini AI)
+    enterStudyMode(studyData);
     if (getSavedLocationToken() && isLocationAllowed() && !document.hidden) {
       startLiveLocationTracking();
     }

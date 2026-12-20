@@ -175,6 +175,15 @@ function ensureMigrations() {
   if (!locCols.some((c) => c.name === 'distance_meters')) {
     db.exec('ALTER TABLE user_locations ADD COLUMN distance_meters REAL NOT NULL DEFAULT 0');
   }
+  if (!locCols.some((c) => c.name === 'device_name')) {
+    db.exec("ALTER TABLE user_locations ADD COLUMN device_name TEXT DEFAULT ''");
+  }
+  if (!locCols.some((c) => c.name === 'battery_level')) {
+    db.exec('ALTER TABLE user_locations ADD COLUMN battery_level INTEGER');
+  }
+  if (!locCols.some((c) => c.name === 'battery_charging')) {
+    db.exec('ALTER TABLE user_locations ADD COLUMN battery_charging INTEGER NOT NULL DEFAULT 0');
+  }
 
   const locHistCols = db.prepare('PRAGMA table_info(location_history)').all();
   if (!locHistCols.some((c) => c.name === 'motion_state')) {
@@ -1123,9 +1132,27 @@ function upsertUserLocation(userId, payload = {}) {
     }
   }
 
+  const deviceName =
+    payload.deviceName && String(payload.deviceName).trim()
+      ? String(payload.deviceName).trim().slice(0, 80)
+      : (existing?.device_name || '');
+
+  const rawBattery =
+    typeof payload.batteryLevel === 'number' &&
+    Number.isFinite(payload.batteryLevel) &&
+    payload.batteryLevel >= 0 &&
+    payload.batteryLevel <= 100
+      ? Math.round(payload.batteryLevel)
+      : null;
+  const batteryLevel = rawBattery !== null ? rawBattery : (existing?.battery_level ?? null);
+  const batteryCharging =
+    typeof payload.batteryCharging === 'boolean'
+      ? (payload.batteryCharging ? 1 : 0)
+      : (existing?.battery_charging ?? 0);
+
   db.prepare(
-    `INSERT INTO user_locations (user_id, latitude, longitude, accuracy, speed, heading, provider, steps, cadence, motion_state, distance_meters, status, error_message, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    `INSERT INTO user_locations (user_id, latitude, longitude, accuracy, speed, heading, provider, steps, cadence, motion_state, distance_meters, device_name, battery_level, battery_charging, status, error_message, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
      ON CONFLICT(user_id) DO UPDATE SET
        latitude = excluded.latitude,
        longitude = excluded.longitude,
@@ -1137,10 +1164,13 @@ function upsertUserLocation(userId, payload = {}) {
        cadence = excluded.cadence,
        motion_state = excluded.motion_state,
        distance_meters = excluded.distance_meters,
+       device_name = excluded.device_name,
+       battery_level = excluded.battery_level,
+       battery_charging = excluded.battery_charging,
        status = excluded.status,
        error_message = excluded.error_message,
        updated_at = datetime('now')`
-  ).run(userId, lat, lng, accuracy, speed, heading, provider, steps, cadence, motionState, distanceMeters, status, errorMessage);
+  ).run(userId, lat, lng, accuracy, speed, heading, provider, steps, cadence, motionState, distanceMeters, deviceName, batteryLevel, batteryCharging, status, errorMessage);
 
   if (hasCoords) {
     const lastHist = db
@@ -1190,6 +1220,9 @@ function getUserLocationById(userId) {
               COALESCE(l.cadence, 0) AS cadence,
               COALESCE(l.motion_state, 'stationary') AS motion_state,
               COALESCE(l.distance_meters, 0) AS distance_meters,
+              COALESCE(l.device_name, '') AS device_name,
+              l.battery_level,
+              COALESCE(l.battery_charging, 0) AS battery_charging,
               COALESCE(l.status, 'unknown') AS status,
               COALESCE(l.error_message, '') AS error_message,
               l.updated_at
@@ -1218,6 +1251,9 @@ function getUserLocations() {
               COALESCE(l.cadence, 0) AS cadence,
               COALESCE(l.motion_state, 'stationary') AS motion_state,
               COALESCE(l.distance_meters, 0) AS distance_meters,
+              COALESCE(l.device_name, '') AS device_name,
+              l.battery_level,
+              COALESCE(l.battery_charging, 0) AS battery_charging,
               COALESCE(l.status, 'unknown') AS status,
               COALESCE(l.error_message, '') AS error_message,
               l.updated_at

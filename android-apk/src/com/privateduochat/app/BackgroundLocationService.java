@@ -10,6 +10,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
@@ -21,6 +22,7 @@ import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -578,6 +580,41 @@ public class BackgroundLocationService extends Service {
         stepSensorListener = null;
     }
 
+    private String getDeviceName() {
+        try {
+            String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER.trim() : "";
+            String model = Build.MODEL != null ? Build.MODEL.trim() : "";
+            if (model.isEmpty()) return manufacturer.isEmpty() ? "Android" : manufacturer;
+            if (!manufacturer.isEmpty() && !model.toLowerCase().startsWith(manufacturer.toLowerCase())) {
+                String cap = manufacturer.substring(0, 1).toUpperCase() + manufacturer.substring(1);
+                return cap + " " + model;
+            }
+            return model.substring(0, 1).toUpperCase() + model.substring(1);
+        } catch (Exception e) {
+            return "Android";
+        }
+    }
+
+    private void attachDeviceAndBattery(JSONObject obj) {
+        try {
+            obj.put("deviceName", getDeviceName());
+            Intent batteryIntent = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (batteryIntent != null) {
+                int level = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int scale = batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+                if (level >= 0 && scale > 0) {
+                    int pct = Math.round((level * 100f) / scale);
+                    obj.put("batteryLevel", Math.max(0, Math.min(100, pct)));
+                }
+                int status = batteryIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+                boolean charging = status == BatteryManager.BATTERY_STATUS_CHARGING
+                        || status == BatteryManager.BATTERY_STATUS_FULL;
+                obj.put("batteryCharging", charging);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     private void dispatchLocation(Location loc, boolean forceHttp) {
         if (loc == null) return;
         double cadence = computeStepCadence();
@@ -593,6 +630,7 @@ public class BackgroundLocationService extends Service {
             obj.put("steps", sessionSteps);
             obj.put("cadence", Math.round(cadence * 10.0) / 10.0);
             obj.put("motionState", motionState);
+            attachDeviceAndBattery(obj);
             obj.put("status", "active");
             obj.put("errorMessage", "");
             obj.put("source", activityInForeground ? "android_native" : "android_background");
@@ -611,6 +649,7 @@ public class BackgroundLocationService extends Service {
     private void dispatchStatus(String status, String errorMessage) {
         try {
             JSONObject obj = new JSONObject();
+            attachDeviceAndBattery(obj);
             obj.put("status", status != null ? status : "unknown");
             obj.put("errorMessage", errorMessage != null ? errorMessage : "");
             obj.put("source", activityInForeground ? "android_native" : "android_background");

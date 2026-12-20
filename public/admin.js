@@ -1051,11 +1051,18 @@
     const provLabel = selected.provider ? ` (${selected.provider.toUpperCase()})` : '';
     const accText = selected.accuracy != null ? `±${Math.round(selected.accuracy)}m${provLabel}` : 'N/A';
     const speedText = selected.speed != null && selected.speed > 0.3 ? `${(selected.speed * 3.6).toFixed(1)} km/h` : '0 km/h';
+    const deviceText = selected.deviceName ? escapeHtml(selected.deviceName) : 'Unknown';
+    const batteryText =
+      selected.batteryLevel != null
+        ? `${selected.batteryCharging ? '⚡' : '🔋'} ${Math.round(selected.batteryLevel)}%`
+        : 'N/A';
     selectedLocationMeta.innerHTML = `
+      <span><strong>Device:</strong> 📱 ${deviceText}</span>
+      <span><strong>Battery:</strong> ${escapeHtml(batteryText)}</span>
+      <span><strong>Accuracy:</strong> ${escapeHtml(accText)}</span>
       <span><strong>Motion:</strong> ${motion.icon} ${escapeHtml(motion.label)}</span>
       <span><strong>Footsteps:</strong> 👣 ${escapeHtml(selected.steps || 0)}${selected.cadence > 0 ? ` (${Math.round(selected.cadence)} spm)` : ''}</span>
       <span><strong>Distance:</strong> ${escapeHtml(formatDistance(selected.distanceMeters))}</span>
-      <span><strong>Accuracy:</strong> ${escapeHtml(accText)}</span>
       <span><strong>Speed:</strong> ${escapeHtml(speedText)}</span>
       <span><strong>Coords:</strong> <code>${escapeHtml(latStr)}, ${escapeHtml(lngStr)}</code></span>
     `;
@@ -1099,9 +1106,16 @@
             ? `~${(loc.accuracy / 1000).toFixed(1)} km${escapeHtml(provTag)}`
             : `±${Math.round(loc.accuracy)}m${escapeHtml(provTag)}`
           : '';
+      const deviceParts = [];
+      if (loc.deviceName) deviceParts.push(`📱 ${escapeHtml(loc.deviceName)}`);
+      if (loc.batteryLevel != null) {
+        const battIcon = loc.batteryCharging ? '⚡' : '🔋';
+        deviceParts.push(`${battIcon} ${Math.round(loc.batteryLevel)}%`);
+      }
+      const deviceBatteryInline = deviceParts.length ? ` · ${deviceParts.join(' · ')}` : '';
       const coordsLine = hasCoords
-        ? `<code>${loc.latitude.toFixed(6)}, ${loc.longitude.toFixed(6)}</code>${accDisplay ? ` · ${accDisplay}` : ''}`
-        : `<span class="partner-sub">${escapeHtml(loc.errorMessage || 'No coordinates recorded yet')}</span>`;
+        ? `<code>${loc.latitude.toFixed(6)}, ${loc.longitude.toFixed(6)}</code>${accDisplay ? ` · ${accDisplay}` : ''}${deviceBatteryInline}`
+        : `<span class="partner-sub">${escapeHtml(loc.errorMessage || 'No coordinates recorded yet')}${deviceBatteryInline}</span>`;
       const ipNoteLine =
         isIp && loc.errorMessage
           ? `<div class="partner-sub" style="margin-top:3px;">🌐 ${escapeHtml(loc.errorMessage)} (GPS Off)</div>`
