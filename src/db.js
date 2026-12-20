@@ -389,7 +389,7 @@ function getNextPairId() {
 function getUsers() {
   return db
     .prepare(
-      'SELECT id, user_id, display_name, access_code, pair_id, is_active, token_version, last_seen_at, created_at, updated_at FROM users ORDER BY pair_id ASC, id ASC'
+      'SELECT id, user_id, display_name, access_code, pair_id, bound_device_id, bound_device_name, is_active, token_version, last_seen_at, created_at, updated_at FROM users ORDER BY pair_id ASC, id ASC'
     )
     .all();
 }
@@ -398,7 +398,7 @@ function getUsersByPairId(pairId) {
   if (pairId == null) return [];
   return db
     .prepare(
-      'SELECT id, user_id, display_name, access_code, pair_id, is_active, token_version, last_seen_at, created_at, updated_at FROM users WHERE pair_id = ? ORDER BY id ASC'
+      'SELECT id, user_id, display_name, access_code, pair_id, bound_device_id, bound_device_name, is_active, token_version, last_seen_at, created_at, updated_at FROM users WHERE pair_id = ? ORDER BY id ASC'
     )
     .all(pairId);
 }
