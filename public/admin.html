@@ -320,6 +320,34 @@
         </div>
 
         <div class="card">
+          <div class="card-header" style="margin-bottom: 10px;">
+            <h2>✨ Google Gemini AI</h2>
+            <span id="geminiAdminStatusPill" class="pill pill-gray">Not Set</span>
+          </div>
+          <p class="partner-sub" style="margin-bottom: 14px;">
+            Set your Google Gemini API key once here (or via <code>GEMINI_API_KEY</code> env var) so Gemini works directly on all devices.
+          </p>
+          <form id="geminiConfigForm" style="margin-bottom: 8px;">
+            <div class="field">
+              <label for="adminGeminiModel">Default Gemini Model</label>
+              <select id="adminGeminiModel">
+                <option value="gemini-2.5-flash">Gemini 2.5 Flash (Fast &amp; Smart)</option>
+                <option value="gemini-2.5-pro">Gemini 2.5 Pro (Deep Reasoning)</option>
+                <option value="gemini-2.0-flash">Gemini 2.0 Flash</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="adminGeminiApiKey">Gemini API Key</label>
+              <input id="adminGeminiApiKey" type="password" placeholder="AIza..." autocomplete="off" />
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="submit" class="btn btn-primary btn-sm">Save Gemini Config</button>
+              <button type="button" id="clearAdminGeminiKeyBtn" class="btn btn-outline btn-sm">Clear Key</button>
+            </div>
+          </form>
+
+          <hr style="border:0;border-top:1px solid var(--border);margin:22px 0;" />
+
           <div class="card-header">
             <h2>Change Admin Password</h2>
           </div>

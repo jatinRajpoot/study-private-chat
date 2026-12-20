@@ -8,7 +8,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <link rel="manifest" href="/manifest.json" />
   <link id="appFavicon" rel="icon" type="image/svg+xml" href="/icon.svg" />
-  <title>Study AI Agent</title>
+  <title>Gemini AI</title>
   <script src="/theme.js"></script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -48,20 +48,20 @@
         <button id="loginBtn" type="submit" class="btn btn-primary btn-block">Enter</button>
       </form>
       <button id="backToStudyBtn" type="button" class="btn btn-outline btn-block" style="margin-top: 10px;">
-        ← Back to Study AI
+        ← Back to Gemini
       </button>
     </div>
   </div>
 
-  <!-- STUDY AI AGENT VIEW (Default Landing Screen) -->
+  <!-- DIRECT GEMINI AI VIEW (Default Landing Screen) -->
   <div id="studyView" class="study-ai-shell">
     <header class="study-ai-header">
       <div class="study-ai-header-top">
         <div class="study-ai-brand">
-          <div class="study-ai-avatar" aria-hidden="true">🎓</div>
+          <div class="study-ai-avatar gemini-avatar" aria-hidden="true">✨</div>
           <div class="study-ai-brand-text">
-            <h1>Study AI Agent</h1>
-            <div class="partner-sub">Personal Study Tutor • Explain, Solve, Quiz &amp; Summarize</div>
+            <h1>Gemini</h1>
+            <div class="partner-sub">Direct Google Gemini AI • Ask, Code, Write, Solve &amp; Analyze</div>
           </div>
         </div>
         <div class="study-ai-top-right">
@@ -84,85 +84,69 @@
       </div>
 
       <div class="header-actions study-ai-header-actions">
-        <span id="studyAiProviderPill" class="pill pill-green">Built-in Tutor</span>
-        <select id="studySubjectSelect" class="study-ai-select" aria-label="Study Subject">
-          <option value="All Subjects">All Subjects</option>
-          <option value="Math">Math</option>
-          <option value="Science">Science</option>
-          <option value="Physics">Physics</option>
-          <option value="Chemistry">Chemistry</option>
-          <option value="Biology">Biology</option>
-          <option value="Coding">Coding</option>
-          <option value="History">History</option>
-          <option value="English">English</option>
+        <span id="geminiStatusPill" class="pill pill-green">Gemini AI</span>
+        <select id="geminiModelSelect" class="study-ai-select" aria-label="Gemini Model">
+          <option value="gemini-2.5-flash">Gemini 2.5 Flash</option>
+          <option value="gemini-2.5-pro">Gemini 2.5 Pro</option>
+          <option value="gemini-2.0-flash">Gemini 2.0 Flash</option>
         </select>
-        <button id="studyAiConfigBtn" type="button" class="btn btn-outline btn-sm hidden" title="Connect Gemini / OpenAI / Groq API Key">⚙️ AI Key</button>
-        <button id="studyNewChatBtn" type="button" class="btn btn-outline btn-sm">New Chat</button>
+        <button id="geminiKeyBtn" type="button" class="btn btn-outline btn-sm" title="Set Gemini API Key">🔑 API Key</button>
+        <button id="geminiNewChatBtn" type="button" class="btn btn-outline btn-sm">New Chat</button>
       </div>
     </header>
 
-    <main id="studyAiMessages" class="study-ai-messages">
-      <div id="studyAiWelcome" class="study-ai-welcome">
-        <div class="study-ai-welcome-icon">🤖</div>
-        <h2>What are we studying today?</h2>
-        <p class="partner-sub">Ask any question, paste your notes to summarize, solve math equations step-by-step, or generate practice quizzes &amp; flashcards.</p>
+    <main id="geminiMessages" class="study-ai-messages">
+      <div id="geminiWelcome" class="study-ai-welcome">
+        <div class="study-ai-welcome-icon gemini-avatar">✨</div>
+        <h2>Hello, how can I help you today?</h2>
+        <p class="partner-sub">Powered directly by Google Gemini — ask anything, write or debug code, solve math, translate, brainstorm, or upload an image or file.</p>
         <div class="study-prompt-grid">
-          <button type="button" class="study-prompt-card" data-mode="explain" data-prompt="Explain photosynthesis simply">
-            <strong>💡 Explain a concept</strong>
-            <span>Explain photosynthesis simply</span>
+          <button type="button" class="study-prompt-card" data-prompt="Explain how AI works in simple Hinglish">
+            <strong>🧠 Explain Anything</strong>
+            <span>Explain how AI works in simple Hinglish</span>
           </button>
-          <button type="button" class="study-prompt-card" data-mode="solve" data-prompt="Solve 2x^2 - 5x + 2 = 0">
-            <strong>🧮 Solve step-by-step</strong>
-            <span>Solve 2x² - 5x + 2 = 0</span>
+          <button type="button" class="study-prompt-card" data-prompt="Write a clean JavaScript function to debounce user input with an example">
+            <strong>💻 Write &amp; Debug Code</strong>
+            <span>Write a clean JS debounce function with example</span>
           </button>
-          <button type="button" class="study-prompt-card" data-mode="quiz" data-prompt="Quiz me on Newton's laws of motion">
-            <strong>📝 Practice Quiz</strong>
-            <span>Quiz me on Newton's laws of motion</span>
+          <button type="button" class="study-prompt-card" data-prompt="Write a short, polite professional email requesting 2 days of leave">
+            <strong>✍️ Write &amp; Draft</strong>
+            <span>Write a professional email for 2 days leave</span>
           </button>
-          <button type="button" class="study-prompt-card" data-mode="flashcards" data-prompt="Flashcards for DNA replication">
-            <strong>🗂️ Flashcards</strong>
-            <span>Flashcards for DNA replication</span>
+          <button type="button" class="study-prompt-card" data-prompt="Create a practical 7-day productivity & study schedule for me">
+            <strong>🚀 Plan &amp; Brainstorm</strong>
+            <span>Create a practical 7-day productivity schedule</span>
           </button>
         </div>
       </div>
     </main>
 
     <div class="study-ai-composer-wrap">
-      <div class="study-mode-bar" role="group" aria-label="Study Mode">
-        <button type="button" class="study-mode-chip active" data-mode="explain">💡 Explain</button>
-        <button type="button" class="study-mode-chip" data-mode="solve">🧮 Solve</button>
-        <button type="button" class="study-mode-chip" data-mode="quiz">📝 Quiz Me</button>
-        <button type="button" class="study-mode-chip" data-mode="flashcards">🗂️ Flashcards</button>
-        <button type="button" class="study-mode-chip" data-mode="summarize">✨ Summarize</button>
-      </div>
-      <form id="studyAiForm" class="study-ai-composer">
-        <textarea id="studyAiInput" rows="1" placeholder="Ask a study question, paste a math problem, or paste notes..." autocomplete="off"></textarea>
-        <button id="studyAiSendBtn" type="submit" class="btn btn-primary">Ask AI</button>
+      <div id="geminiAttachPreview" class="gemini-attach-preview hidden"></div>
+      <form id="geminiForm" class="study-ai-composer">
+        <input id="geminiFileInput" type="file" accept="image/*,.pdf,.txt,.md,.js,.ts,.py,.java,.c,.cpp,.html,.css,.json,.csv" multiple class="hidden" />
+        <button id="geminiAttachBtn" type="button" class="btn btn-outline btn-icon" title="Attach image, PDF, or text file" aria-label="Attach file">📎</button>
+        <textarea id="geminiInput" rows="1" placeholder="Ask Gemini anything..." autocomplete="off"></textarea>
+        <button id="geminiSendBtn" type="submit" class="btn btn-primary">Send</button>
       </form>
     </div>
   </div>
 
-  <!-- STUDY AI API KEY MODAL (OPTIONAL) -->
-  <div id="studyAiKeyModal" class="modal-backdrop hidden">
+  <!-- GEMINI API KEY MODAL -->
+  <div id="geminiKeyModal" class="modal-backdrop hidden">
     <div class="modal-card">
-      <h2 style="margin-bottom: 6px; font-size: 18px;">Connect AI Model (Optional)</h2>
-      <p class="partner-sub" style="margin-bottom: 16px;">The Built-in Tutor works without any key. For full conversational AI, connect your Gemini, OpenAI, or Groq API key (saved only in this browser).</p>
+      <h2 style="margin-bottom: 6px; font-size: 18px;">✨ Google Gemini API Key</h2>
+      <p class="partner-sub" style="margin-bottom: 16px;">
+        Enter your free Google Gemini API key from <strong>aistudio.google.com/apikey</strong>. Saved locally in this browser (overrides server key if set).
+      </p>
       <div class="field">
-        <label for="studyAiProviderSelect">AI Provider</label>
-        <select id="studyAiProviderSelect">
-          <option value="gemini">Google Gemini (gemini-2.0-flash)</option>
-          <option value="groq">Groq (llama-3.3-70b-versatile)</option>
-          <option value="openai">OpenAI (gpt-4o-mini)</option>
-        </select>
-      </div>
-      <div class="field">
-        <label for="studyAiKeyInput">API Key</label>
-        <input id="studyAiKeyInput" type="password" placeholder="Paste your API key (leave empty to use Built-in Tutor)" autocomplete="off" />
+        <label for="geminiKeyInput">Gemini API Key</label>
+        <input id="geminiKeyInput" type="password" placeholder="AIza..." autocomplete="off" />
       </div>
       <div class="modal-actions">
-        <button id="studyAiKeyClearBtn" type="button" class="btn btn-outline btn-sm">Use Built-in</button>
-        <button id="studyAiKeyCancelBtn" type="button" class="btn btn-outline btn-sm">Cancel</button>
-        <button id="studyAiKeySaveBtn" type="button" class="btn btn-primary btn-sm">Save Key</button>
+        <button id="geminiKeyClearBtn" type="button" class="btn btn-outline btn-sm">Clear Key</button>
+        <button id="geminiKeyCancelBtn" type="button" class="btn btn-outline btn-sm">Cancel</button>
+        <button id="geminiKeySaveBtn" type="button" class="btn btn-primary btn-sm">Save Key</button>
       </div>
     </div>
   </div>
@@ -339,7 +323,7 @@
   <script src="/socket.io/socket.io.js"></script>
   <script src="/updater.js"></script>
   <script src="/security.js"></script>
-  <script src="/study.js"></script>
+  <script src="/gemini.js"></script>
   <script src="/chat.js"></script>
 </body>
 </html>

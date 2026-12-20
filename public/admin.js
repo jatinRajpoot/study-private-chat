@@ -61,6 +61,12 @@
   const currentAdminPw = document.getElementById('currentAdminPw');
   const newAdminPw = document.getElementById('newAdminPw');
 
+  const geminiConfigForm = document.getElementById('geminiConfigForm');
+  const adminGeminiModel = document.getElementById('adminGeminiModel');
+  const adminGeminiApiKey = document.getElementById('adminGeminiApiKey');
+  const clearAdminGeminiKeyBtn = document.getElementById('clearAdminGeminiKeyBtn');
+  const geminiAdminStatusPill = document.getElementById('geminiAdminStatusPill');
+
   const cloudSyncPill = document.getElementById('cloudSyncPill');
   const cloudSyncInfo = document.getElementById('cloudSyncInfo');
   const cloudSyncNowBtn = document.getElementById('cloudSyncNowBtn');
@@ -495,6 +501,18 @@
     studyCodeStatusPill.className = `pill ${studyEnabled ? 'pill-green' : 'pill-gray'}`;
     studyCodeInput.value = state.settings.studyCode || '0000';
 
+    if (adminGeminiModel) {
+      adminGeminiModel.value = state.settings.geminiModel || 'gemini-2.5-flash';
+    }
+    if (adminGeminiApiKey) {
+      adminGeminiApiKey.value = state.settings.geminiApiKey || '';
+    }
+    if (geminiAdminStatusPill) {
+      const hasAdminKey = Boolean(state.settings.geminiApiKey);
+      geminiAdminStatusPill.textContent = hasAdminKey ? 'Key Saved' : 'Using Env / User Key';
+      geminiAdminStatusPill.className = `pill ${hasAdminKey ? 'pill-green' : 'pill-gray'}`;
+    }
+
     if (cloudSyncPill && cloudSyncInfo) {
       const cs = state.cloudSync || {};
       if (cs.enabled && cs.connected) {
@@ -882,6 +900,19 @@
   appTitleForm.addEventListener('submit', (e) => {
     e.preventDefault();
     updateSettings({ appTitle: appTitleInput.value.trim() });
+  });
+
+  geminiConfigForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    updateSettings({
+      geminiApiKey: adminGeminiApiKey.value.trim(),
+      geminiModel: adminGeminiModel.value,
+    });
+  });
+
+  clearAdminGeminiKeyBtn?.addEventListener('click', () => {
+    adminGeminiApiKey.value = '';
+    updateSettings({ geminiApiKey: '' });
   });
 
   iconPresetBtns.forEach((btn) => {

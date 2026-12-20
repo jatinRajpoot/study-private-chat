@@ -13,7 +13,7 @@ const multer = require('multer');
 const { Server } = require('socket.io');
 
 const cloudSync = require('./src/cloudSync');
-const studyAi = require('./src/studyAi');
+const gemini = require('./src/gemini');
 
 const PORT = Number(process.env.PORT) || 3000;
 const HTTPS_PORT = Number(process.env.HTTPS_PORT) || 3443;
@@ -125,8 +125,8 @@ app.use(
 
 // --- Live Over-The-Air (OTA) App Version Tracking ---
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const WATCHED_ASSETS = ['index.html', 'styles.css', 'chat.js', 'study.js', 'security.js', 'updater.js', 'sw.js', 'manifest.json', 'admin.html', 'admin.js'];
-const WATCHED_BACKEND = ['server.js', 'package.json', 'src/db.js', 'src/auth.js', 'src/studyAi.js'];
+const WATCHED_ASSETS = ['index.html', 'styles.css', 'chat.js', 'gemini.js', 'security.js', 'updater.js', 'sw.js', 'manifest.json', 'admin.html', 'admin.js'];
+const WATCHED_BACKEND = ['server.js', 'package.json', 'src/db.js', 'src/auth.js', 'src/gemini.js'];
 let manualBumpNonce = 0;
 let currentAppVersion = '';
 let currentAppUpdatedAt = new Date().toISOString();
@@ -578,37 +578,46 @@ app.get('/api/auth/me', (req, res) => {
 });
 
 // ==========================================
-// STUDY AI AGENT ROUTES (Default Landing Screen)
+// DIRECT GEMINI AI ROUTES (Default Landing Screen)
 // ==========================================
-app.get('/api/study/ai/status', (_req, res) => {
-  res.json({ provider: studyAi.getConfiguredServerProvider() });
-});
+function handleGeminiStatus(_req, res) {
+  res.json(gemini.getGeminiStatus(db.getSettings()));
+}
 
-app.post('/api/study/ai', async (req, res) => {
+async function handleGeminiChat(req, res) {
   const message = String(req.body?.message || '').trim();
-  if (!message) {
-    return res.status(400).json({ error: 'Please enter a study question.' });
+  const attachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+  if (!message && attachments.length === 0) {
+    return res.status(400).json({ error: 'Please enter a message or attach a file.' });
   }
   const history = Array.isArray(req.body?.history) ? req.body.history : [];
-  const subject = String(req.body?.subject || 'All Subjects').slice(0, 40);
-  const mode = String(req.body?.mode || 'explain').slice(0, 30);
-  const customProvider = req.body?.customProvider ? String(req.body.customProvider) : '';
+  const model = req.body?.model ? String(req.body.model).slice(0, 60) : '';
   const customApiKey = req.body?.customApiKey ? String(req.body.customApiKey) : '';
 
   try {
-    const result = await studyAi.askStudyAgent({
+    const result = await gemini.askGemini({
       message,
       history,
-      subject,
-      mode,
-      customProvider,
+      attachments,
+      model,
       customApiKey,
+      settings: db.getSettings(),
     });
     res.json(result);
   } catch (err) {
-    res.status(502).json({ error: err?.message || 'AI Study Agent could not respond right now.' });
+    const status = err?.code === 'MISSING_API_KEY' ? 400 : 502;
+    res.status(status).json({
+      error: err?.message || 'Gemini could not respond right now.',
+      code: err?.code || 'GEMINI_ERROR',
+    });
   }
-});
+}
+
+app.get('/api/gemini/status', handleGeminiStatus);
+app.post('/api/gemini/chat', handleGeminiChat);
+// Compatibility aliases
+app.get('/api/study/ai/status', handleGeminiStatus);
+app.post('/api/study/ai', handleGeminiChat);
 
 // Legacy study data routes kept for compatibility
 app.get('/api/study/data', auth.requireStudy, (_req, res) => {
@@ -1156,8 +1165,24 @@ app.patch('/api/admin/settings', auth.requireAdmin, (req, res) => {
     permissions,
     studyCodeEnabled,
     studyCode,
+    geminiApiKey,
+    geminiModel,
   } = req.body || {};
   const changes = [];
+
+  if (geminiApiKey !== undefined) {
+    const trimmedKey = String(geminiApiKey || '').trim();
+    db.setSetting('gemini_api_key', trimmedKey);
+    changes.push(trimmedKey ? 'updated Gemini API key' : 'cleared Gemini API key');
+  }
+
+  if (geminiModel !== undefined) {
+    const m = String(geminiModel || '').trim().slice(0, 60);
+    if (m) {
+      db.setSetting('gemini_model', m);
+      changes.push(`gemini model->${m}`);
+    }
+  }
 
   if (studyCode !== undefined) {
     const trimmedCode = String(studyCode).trim();
