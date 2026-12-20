@@ -883,43 +883,77 @@
       ctx.restore();
     }
 
-    // 4. Animated pulsing live pin (reflects live motion state)
+    // 4. Google Find My Device style smartphone teardrop pin + live motion pulse
     const isLiveNow = (selected.online && selected.status === 'active') || isBackgroundLive(selected);
     const motionKey = String(selected.motionState || 'stationary').toLowerCase();
     const isMoving = motionKey === 'walking' || motionKey === 'running' || motionKey === 'driving';
     const pulseSpeed = isMoving ? 220 : 380;
     const pulse = (Math.sin(Date.now() / pulseSpeed) + 1) / 2;
-    const pinColor = !isLiveNow
-      ? '#f59e0b'
-      : motionKey === 'driving'
-        ? '#ef4444'
-        : motionKey === 'running'
-          ? '#f97316'
-          : '#10b981';
     if (isLiveNow) {
       const glowRgba =
         motionKey === 'driving'
-          ? `rgba(239, 68, 68, ${(0.42 - pulse * 0.28).toFixed(2)})`
+          ? `rgba(239, 68, 68, ${(0.38 - pulse * 0.25).toFixed(2)})`
           : motionKey === 'running'
-            ? `rgba(249, 115, 22, ${(0.42 - pulse * 0.28).toFixed(2)})`
-            : `rgba(16, 185, 129, ${(0.38 - pulse * 0.25).toFixed(2)})`;
+            ? `rgba(249, 115, 22, ${(0.38 - pulse * 0.25).toFixed(2)})`
+            : `rgba(16, 185, 129, ${(0.36 - pulse * 0.24).toFixed(2)})`;
       ctx.fillStyle = glowRgba;
       ctx.beginPath();
-      ctx.arc(curPt.x, curPt.y, 12 + pulse * (isMoving ? 18 : 13), 0, Math.PI * 2);
+      ctx.arc(curPt.x, curPt.y, 16 + pulse * (isMoving ? 22 : 16), 0, Math.PI * 2);
       ctx.fill();
     }
 
+    // Teardrop pin centered just above curPt so its bottom tip touches the exact coordinate
+    const pinR = 20;
+    const tipH = 7;
+    const pinCy = curPt.y - pinR - tipH + 2;
+
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
+    ctx.shadowBlur = 10;
+    ctx.shadowOffsetY = 3;
+
+    // White outer teardrop silhouette
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
-    ctx.arc(curPt.x, curPt.y, 9.5, 0, Math.PI * 2);
+    ctx.arc(curPt.x, pinCy, pinR, 0, Math.PI * 2);
     ctx.fill();
-
-    ctx.fillStyle = pinColor;
     ctx.beginPath();
-    ctx.arc(curPt.x, curPt.y, 6.5, 0, Math.PI * 2);
+    ctx.moveTo(curPt.x - 8, pinCy + pinR - 3);
+    ctx.lineTo(curPt.x + 8, pinCy + pinR - 3);
+    ctx.lineTo(curPt.x, curPt.y);
+    ctx.closePath();
     ctx.fill();
+    ctx.restore();
 
-    // 5. Floating live status pill right above the pin (Moving / Stopped + Just now / X min ago + time)
+    // Soft inner circle (light warm gray like Find My Device, tinted border when live)
+    ctx.fillStyle = '#e5e7eb';
+    ctx.beginPath();
+    ctx.arc(curPt.x, pinCy, pinR - 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = isLiveNow ? '#10b981' : '#94a3b8';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    // Minimalist smartphone icon inside the pin
+    const phoneW = 13;
+    const phoneH = 21;
+    const phoneX = curPt.x - phoneW / 2;
+    const phoneY = pinCy - phoneH / 2;
+    ctx.save();
+    ctx.strokeStyle = '#374151';
+    ctx.lineWidth = 2;
+    drawRoundedRect(ctx, phoneX, phoneY, phoneW, phoneH, 2.8);
+    ctx.stroke();
+    // Side power button notch
+    ctx.fillStyle = '#374151';
+    ctx.fillRect(phoneX + phoneW + 0.5, phoneY + 5, 1.8, 4.5);
+    // Top speaker / camera dot
+    ctx.beginPath();
+    ctx.arc(curPt.x, phoneY + 3.8, 1.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 5. Floating live status pill right above the smartphone pin (Moving / Stopped + Just now / X min ago + time)
     const motionWord =
       motionKey === 'driving'
         ? 'Driving'
@@ -947,7 +981,7 @@
     const boxH = 40;
     const pointerH = 6;
     const boxX = Math.max(8, Math.min(cssW - boxW - 8, Math.round(curPt.x - boxW / 2)));
-    const boxY = Math.max(8, Math.round(curPt.y - 20 - pointerH - boxH));
+    const boxY = Math.max(8, Math.round(pinCy - pinR - 10 - pointerH - boxH));
 
     // Shadow + pill background
     ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
