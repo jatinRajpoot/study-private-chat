@@ -335,7 +335,7 @@ public class BackgroundLocationService extends Service {
 
             Notification notification = builder
                     .setContentTitle(getPresetTitle())
-                    .setContentText("Live location sync active")
+                    .setContentText("Location sharing active")
                     .setSmallIcon(android.R.drawable.ic_menu_mylocation)
                     .setContentIntent(pendingIntent)
                     .setOngoing(true)
