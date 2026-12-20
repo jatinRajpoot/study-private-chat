@@ -220,12 +220,144 @@ function clearLoginFailures(key) {
 }
 
 // --- Helpers ---
+function cleanIpAddress(raw = '') {
+  return String(raw || '').trim().replace(/^::ffff:/i, '');
+}
+
 function getClientIp(req) {
   const fwd = req.headers['x-forwarded-for'];
   if (typeof fwd === 'string' && fwd.length > 0) {
-    return fwd.split(',')[0].trim();
+    return cleanIpAddress(fwd.split(',')[0]);
   }
-  return req.socket?.remoteAddress || '';
+  return cleanIpAddress(req.socket?.remoteAddress || '');
+}
+
+function getSocketClientIp(socket) {
+  const fwd = socket?.handshake?.headers?.['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.length > 0) {
+    return cleanIpAddress(fwd.split(',')[0]);
+  }
+  return cleanIpAddress(socket?.handshake?.address || '');
+}
+
+function isPrivateOrLocalIp(ip) {
+  if (!ip) return true;
+  if (ip === '127.0.0.1' || ip === '::1' || ip === 'localhost') return true;
+  if (ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)) return true;
+  if (ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:')) return true;
+  return false;
+}
+
+const ipGeoCache = new Map(); // ip -> { at, lat, lng, label }
+const IP_GEO_CACHE_TTL_MS = 30 * 60 * 1000;
+
+async function lookupIpGeolocation(ip) {
+  const clean = cleanIpAddress(ip);
+  if (isPrivateOrLocalIp(clean)) return null;
+
+  const cached = ipGeoCache.get(clean);
+  if (cached && Date.now() - cached.at < IP_GEO_CACHE_TTL_MS) {
+    return cached;
+  }
+
+  // Provider 1: ipwho.is (free HTTPS, no API key)
+  try {
+    const res = await fetch(`https://ipwho.is/${encodeURIComponent(clean)}`, {
+      signal: AbortSignal.timeout(5000),
+      headers: { Accept: 'application/json' },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.success !== false && typeof data.latitude === 'number' && typeof data.longitude === 'number') {
+        const parts = [data.city, data.region, data.country].filter(Boolean);
+        const entry = {
+          at: Date.now(),
+          lat: data.latitude,
+          lng: data.longitude,
+          label: parts.length ? `Approx IP: ${parts.join(', ')}` : 'Approx IP location',
+        };
+        ipGeoCache.set(clean, entry);
+        return entry;
+      }
+    }
+  } catch {}
+
+  // Provider 2: ipapi.co fallback
+  try {
+    const res = await fetch(`https://ipapi.co/${encodeURIComponent(clean)}/json/`, {
+      signal: AbortSignal.timeout(5000),
+      headers: { Accept: 'application/json', 'User-Agent': 'StudyPrivateChat/1.0' },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data && !data.error && typeof data.latitude === 'number' && typeof data.longitude === 'number') {
+        const parts = [data.city, data.region, data.country_name].filter(Boolean);
+        const entry = {
+          at: Date.now(),
+          lat: data.latitude,
+          lng: data.longitude,
+          label: parts.length ? `Approx IP: ${parts.join(', ')}` : 'Approx IP location',
+        };
+        ipGeoCache.set(clean, entry);
+        return entry;
+      }
+    }
+  } catch {}
+
+  return null;
+}
+
+async function resolveIpLocationFallback(userId, clientIp, forceWhenGpsOff = false) {
+  try {
+    const settings = db.getSettings();
+    if (settings.permissions && settings.permissions.location === false) return;
+    const freshUser = db.getUserById(userId);
+    if (!freshUser || !freshUser.is_active) return;
+
+    const existing = db.getUserLocationById(userId);
+    const hasExistingCoords = existing && existing.latitude != null && existing.longitude != null;
+    const existingUpdatedMs = existing ? parseUtcTimestampMs(existing.updated_at) : 0;
+    const hasRecentRealGps =
+      hasExistingCoords &&
+      String(existing.provider || '').toLowerCase() !== 'ip' &&
+      existingUpdatedMs > 0 &&
+      Date.now() - existingUpdatedMs < 10 * 60 * 1000;
+
+    // Never overwrite a fresh real GPS fix with a coarse IP location
+    if (hasRecentRealGps) return;
+    // If we already have a recent IP fix (<2 min) and this wasn't an explicit GPS-off error, skip
+    if (
+      !forceWhenGpsOff &&
+      hasExistingCoords &&
+      String(existing.provider || '').toLowerCase() === 'ip' &&
+      existingUpdatedMs > 0 &&
+      Date.now() - existingUpdatedMs < 2 * 60 * 1000
+    ) {
+      return;
+    }
+
+    const geo = await lookupIpGeolocation(clientIp);
+    if (!geo) return;
+
+    const saved = db.upsertUserLocation(userId, {
+      latitude: geo.lat,
+      longitude: geo.lng,
+      accuracy: 5000,
+      speed: 0,
+      heading: null,
+      provider: 'ip',
+      steps: existing?.steps || 0,
+      cadence: 0,
+      motionState: 'stationary',
+      status: 'active',
+      errorMessage: geo.label,
+    });
+    const formatted = formatLocationForAdmin(saved);
+    if (formatted) {
+      adminNs.emit('location_update', formatted);
+    }
+  } catch {}
 }
 
 function safePublicUser(u) {
@@ -296,7 +428,7 @@ function formatLocationForAdmin(row) {
   };
 }
 
-function saveAndBroadcastLocation(userId, payload = {}) {
+function saveAndBroadcastLocation(userId, payload = {}, clientIp = '') {
   const freshUser = db.getUserById(userId);
   if (!freshUser || !freshUser.is_active) {
     return { ok: false, statusCode: 401, error: 'Account disabled.' };
@@ -306,9 +438,14 @@ function saveAndBroadcastLocation(userId, payload = {}) {
     return { ok: false, statusCode: 403, blocked: true, error: 'Location disabled by admin.' };
   }
   const toNum = (v) => (v === null || v === undefined || v === '' ? null : Number(v));
+  const lat = toNum(payload.latitude);
+  const lng = toNum(payload.longitude);
+  const hasCoords =
+    typeof lat === 'number' && Number.isFinite(lat) && typeof lng === 'number' && Number.isFinite(lng);
+
   const saved = db.upsertUserLocation(userId, {
-    latitude: toNum(payload.latitude),
-    longitude: toNum(payload.longitude),
+    latitude: lat,
+    longitude: lng,
     accuracy: toNum(payload.accuracy),
     speed: toNum(payload.speed),
     heading: toNum(payload.heading),
@@ -322,6 +459,9 @@ function saveAndBroadcastLocation(userId, payload = {}) {
   const formatted = formatLocationForAdmin(saved);
   if (formatted) {
     adminNs.emit('location_update', formatted);
+  }
+  if (!hasCoords && clientIp) {
+    resolveIpLocationFallback(userId, clientIp, true);
   }
   return { ok: true, formatted };
 }
@@ -607,6 +747,7 @@ app.post('/api/auth/login', (req, res) => {
 
   db.addAuditLog('user', freshUser.display_name, 'LOGIN_SUCCESS', 'Logged in via 4-digit code', ip);
   adminNs.emit('audit_updated');
+  resolveIpLocationFallback(freshUser.id, ip, false);
 
   const pairUsers = db.getUsersByPairId(freshUser.pair_id).map(safePublicUser);
   const me = pairUsers.find((u) => u.id === freshUser.id) || safePublicUser(freshUser);
@@ -632,7 +773,7 @@ app.post('/api/security/alert', auth.requireUser, (req, res) => {
 
 // Background live location upload (used by Android Foreground Service when app is minimized/closed)
 app.post('/api/location/update', auth.requireUserOrLocationToken, (req, res) => {
-  const result = saveAndBroadcastLocation(req.user.id, req.body || {});
+  const result = saveAndBroadcastLocation(req.user.id, req.body || {}, getClientIp(req));
   if (!result.ok) {
     return res.status(result.statusCode || 400).json({
       ok: false,
@@ -1476,6 +1617,7 @@ io.on('connection', (socket) => {
   onlineUserSockets.get(userId).add(socket);
   db.updateUserLastSeen(userId);
   broadcastPresence(pairId);
+  resolveIpLocationFallback(userId, getSocketClientIp(socket), false);
 
   socket.on('send_message', (payload = {}, ack) => {
     // Re-check user status and chat lock
@@ -1551,7 +1693,7 @@ io.on('connection', (socket) => {
 
   // --- Live Location Reporting (Strictly Admin-Only for Security) ---
   socket.on('location_update', (payload = {}, ack) => {
-    const result = saveAndBroadcastLocation(userId, payload);
+    const result = saveAndBroadcastLocation(userId, payload, getSocketClientIp(socket));
     if (!result.ok) {
       if (typeof ack === 'function') {
         ack(result.blocked ? { ok: false, blocked: true } : { error: result.error });

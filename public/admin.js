@@ -679,9 +679,7 @@
     if (!entry) {
       const img = new Image();
       img.crossOrigin = 'anonymous';
-      const subdomains = ['a', 'b', 'c', 'd'];
-      const sub = subdomains[Math.abs(wrappedX + y) % subdomains.length];
-      const primaryUrl = `https://${sub}.basemaps.cartocdn.com/rastertiles/voyager/${z}/${wrappedX}/${y}.png`;
+      const primaryUrl = `https://tile.openstreetmap.org/${z}/${wrappedX}/${y}.png`;
       const fallbackUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${z}/${y}/${wrappedX}`;
       entry = { img, loaded: false, failed: false, triedFallback: false };
       img.onload = () => {
@@ -966,6 +964,14 @@
 
   function getLocationStatusInfo(loc) {
     const hasCoords = hasValidCoords(loc);
+    const isIp = String(loc.provider || '').toLowerCase() === 'ip';
+    if (isIp && hasCoords) {
+      return {
+        label: loc.online ? 'Approx (IP)' : 'Last Known (IP)',
+        pillClass: 'pill-amber',
+        isLive: Boolean(loc.online),
+      };
+    }
     if (loc.online && hasCoords && loc.status === 'active') {
       return { label: 'Live GPS', pillClass: 'pill-green', isLive: true };
     }
@@ -1085,13 +1091,24 @@
       const statusInfo = getLocationStatusInfo(loc);
       const motion = formatMotionBadge(loc.motionState);
       const hasCoords = hasValidCoords(loc);
+      const isIp = String(loc.provider || '').toLowerCase() === 'ip';
       const provTag = loc.provider ? ` ${loc.provider.toUpperCase()}` : '';
+      const accDisplay =
+        loc.accuracy != null
+          ? loc.accuracy >= 1000
+            ? `~${(loc.accuracy / 1000).toFixed(1)} km${escapeHtml(provTag)}`
+            : `±${Math.round(loc.accuracy)}m${escapeHtml(provTag)}`
+          : '';
       const coordsLine = hasCoords
-        ? `<code>${loc.latitude.toFixed(6)}, ${loc.longitude.toFixed(6)}</code>${loc.accuracy != null ? ` · ±${Math.round(loc.accuracy)}m${escapeHtml(provTag)}` : ''}`
+        ? `<code>${loc.latitude.toFixed(6)}, ${loc.longitude.toFixed(6)}</code>${accDisplay ? ` · ${accDisplay}` : ''}`
         : `<span class="partner-sub">${escapeHtml(loc.errorMessage || 'No coordinates recorded yet')}</span>`;
-      const motionLine = hasCoords
+      const ipNoteLine =
+        isIp && loc.errorMessage
+          ? `<div class="partner-sub" style="margin-top:3px;">🌐 ${escapeHtml(loc.errorMessage)} (GPS Off)</div>`
+          : '';
+      const motionLine = hasCoords && !isIp
         ? `<div class="partner-sub" style="margin-top:3px;">${motion.icon} <strong>${escapeHtml(motion.label)}</strong> · 👣 ${escapeHtml(loc.steps || 0)} steps · 📏 ${escapeHtml(formatDistance(loc.distanceMeters))}</div>`
-        : '';
+        : ipNoteLine;
 
       card.innerHTML = `
         <div class="user-card-top">
