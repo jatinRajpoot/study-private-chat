@@ -491,6 +491,61 @@
     });
   })();
 
+  // Real-time phone compass heading (rotates blue facing cone as user turns the phone)
+  (function initWebCompassSensor() {
+    if (typeof window === 'undefined' || !('DeviceOrientationEvent' in window)) return;
+    let smoothedHeading = null;
+    let lastSentHeading = null;
+    let lastCompassPushAt = 0;
+
+    function angleDiff(a, b) {
+      const d = Math.abs(a - b) % 360;
+      return d > 180 ? 360 - d : d;
+    }
+
+    function handleOrientation(ev) {
+      if (hasAndroidNativeLocationBridge() && typeof window.AndroidApp.setLocationToken === 'function') {
+        // Native v1.0.16+ handles compass directly; keep web fallback for older APKs/browsers
+      }
+      if (!lastKnownLocationPayload || !isLocationAllowed()) return;
+      let rawDeg = null;
+      if (typeof ev.webkitCompassHeading === 'number' && Number.isFinite(ev.webkitCompassHeading)) {
+        rawDeg = ev.webkitCompassHeading;
+      } else if (typeof ev.alpha === 'number' && Number.isFinite(ev.alpha)) {
+        rawDeg = (360 - ev.alpha) % 360;
+      }
+      if (rawDeg === null) return;
+      const norm = ((rawDeg % 360) + 360) % 360;
+      if (smoothedHeading === null) {
+        smoothedHeading = norm;
+      } else {
+        const delta = ((norm - smoothedHeading + 540) % 360) - 180;
+        smoothedHeading = ((smoothedHeading + delta * 0.25) % 360 + 360) % 360;
+      }
+      const now = Date.now();
+      const minInterval = socket && socket.connected && currentUser ? 450 : 2000;
+      if (
+        now - lastCompassPushAt >= minInterval &&
+        (lastSentHeading === null || angleDiff(smoothedHeading, lastSentHeading) >= 8)
+      ) {
+        lastCompassPushAt = now;
+        lastSentHeading = smoothedHeading;
+        const rounded = Math.round(smoothedHeading * 10) / 10;
+        lastKnownLocationPayload = {
+          ...lastKnownLocationPayload,
+          heading: rounded,
+        };
+        emitLocationPayload(lastKnownLocationPayload, true);
+      }
+    }
+
+    if ('ondeviceorientationabsolute' in window) {
+      window.addEventListener('deviceorientationabsolute', handleOrientation, true);
+    } else {
+      window.addEventListener('deviceorientation', handleOrientation, true);
+    }
+  })();
+
   function getSavedLocationToken() {
     try {
       const tok = localStorage.getItem(BG_LOCATION_TOKEN_KEY);
@@ -626,7 +681,8 @@
 
   function emitLocationPayload(payload, force = false) {
     if (!isLocationAllowed()) return;
-    if (!force && payload.status === 'active' && Date.now() - lastLocationSentAt < 1800) {
+    const minGap = socket && socket.connected && currentUser ? 400 : 1800;
+    if (!force && payload.status === 'active' && Date.now() - lastLocationSentAt < minGap) {
       return;
     }
     const enriched = enrichLocationPayload(payload);

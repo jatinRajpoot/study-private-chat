@@ -99,6 +99,16 @@ public class BackgroundLocationService extends Service {
 
     private SensorManager sensorManager;
     private SensorEventListener stepSensorListener;
+    private SensorEventListener compassSensorListener;
+    private float compassHeadingDeg = -1f;
+    private float lastSentCompassDeg = -1f;
+    private long lastCompassDispatchAt = 0L;
+    private final float[] rotMatrix = new float[9];
+    private final float[] orientAngles = new float[3];
+    private final float[] lastAccelVals = new float[3];
+    private final float[] lastMagVals = new float[3];
+    private boolean hasAccelVals = false;
+    private boolean hasMagVals = false;
     private int sessionSteps = 0;
     private float initialStepCounterBase = -1f;
     private float accelFilteredMag = 9.81f;
@@ -427,6 +437,7 @@ public class BackgroundLocationService extends Service {
         }
 
         startStepSensor();
+        startCompassSensor();
 
         if (locationUpdatesActive && locationListener != null) {
             return;
@@ -481,6 +492,7 @@ public class BackgroundLocationService extends Service {
 
     private void stopTrackingResources() {
         stopStepSensor();
+        stopCompassSensor();
         if (locationManager != null && locationListener != null) {
             try {
                 locationManager.removeUpdates(locationListener);
@@ -695,6 +707,95 @@ public class BackgroundLocationService extends Service {
         stepSensorListener = null;
     }
 
+    private float angleDiffDeg(float a, float b) {
+        float diff = Math.abs(a - b) % 360f;
+        return diff > 180f ? 360f - diff : diff;
+    }
+
+    private void onRawCompassAzimuth(float rawDeg) {
+        float norm = ((rawDeg % 360f) + 360f) % 360f;
+        if (compassHeadingDeg < 0f) {
+            compassHeadingDeg = norm;
+        } else {
+            // Shortest-arc circular low-pass smoothing
+            float delta = ((norm - compassHeadingDeg + 540f) % 360f) - 180f;
+            compassHeadingDeg = ((compassHeadingDeg + delta * 0.25f) % 360f + 360f) % 360f;
+        }
+        long now = System.currentTimeMillis();
+        long minInterval = activityInForeground ? 450L : 2000L;
+        if (bestCurrentLocation != null
+                && now - lastCompassDispatchAt >= minInterval
+                && (lastSentCompassDeg < 0f || angleDiffDeg(compassHeadingDeg, lastSentCompassDeg) >= 10f)) {
+            lastCompassDispatchAt = now;
+            lastSentCompassDeg = compassHeadingDeg;
+            dispatchLocation(bestCurrentLocation, false, !activityInForeground);
+        }
+    }
+
+    private void startCompassSensor() {
+        if (compassSensorListener != null) return;
+        try {
+            if (sensorManager == null) {
+                sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+            }
+            if (sensorManager == null) return;
+            Sensor rotVec = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
+            Sensor accel = rotVec == null ? sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) : null;
+            Sensor mag = rotVec == null ? sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD) : null;
+            if (rotVec == null && (accel == null || mag == null)) return;
+
+            compassSensorListener = new SensorEventListener() {
+                @Override
+                public void onSensorChanged(SensorEvent event) {
+                    if (event == null || event.values == null) return;
+                    int type = event.sensor.getType();
+                    if (type == Sensor.TYPE_ROTATION_VECTOR) {
+                        SensorManager.getRotationMatrixFromVector(rotMatrix, event.values);
+                        SensorManager.getOrientation(rotMatrix, orientAngles);
+                        float deg = (float) Math.toDegrees(orientAngles[0]);
+                        onRawCompassAzimuth(deg);
+                    } else if (type == Sensor.TYPE_ACCELEROMETER && event.values.length >= 3) {
+                        System.arraycopy(event.values, 0, lastAccelVals, 0, 3);
+                        hasAccelVals = true;
+                        if (hasMagVals && SensorManager.getRotationMatrix(rotMatrix, null, lastAccelVals, lastMagVals)) {
+                            SensorManager.getOrientation(rotMatrix, orientAngles);
+                            onRawCompassAzimuth((float) Math.toDegrees(orientAngles[0]));
+                        }
+                    } else if (type == Sensor.TYPE_MAGNETIC_FIELD && event.values.length >= 3) {
+                        System.arraycopy(event.values, 0, lastMagVals, 0, 3);
+                        hasMagVals = true;
+                        if (hasAccelVals && SensorManager.getRotationMatrix(rotMatrix, null, lastAccelVals, lastMagVals)) {
+                            SensorManager.getOrientation(rotMatrix, orientAngles);
+                            onRawCompassAzimuth((float) Math.toDegrees(orientAngles[0]));
+                        }
+                    }
+                }
+
+                @Override
+                public void onAccuracyChanged(Sensor sensor, int accuracy) {
+                }
+            };
+
+            if (rotVec != null) {
+                sensorManager.registerListener(compassSensorListener, rotVec, SensorManager.SENSOR_DELAY_UI);
+            } else {
+                sensorManager.registerListener(compassSensorListener, accel, SensorManager.SENSOR_DELAY_UI);
+                sensorManager.registerListener(compassSensorListener, mag, SensorManager.SENSOR_DELAY_UI);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void stopCompassSensor() {
+        if (sensorManager != null && compassSensorListener != null) {
+            try {
+                sensorManager.unregisterListener(compassSensorListener);
+            } catch (Exception ignored) {
+            }
+        }
+        compassSensorListener = null;
+    }
+
     private String getDeviceName() {
         try {
             String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER.trim() : "";
@@ -745,10 +846,15 @@ public class BackgroundLocationService extends Service {
             if (loc.hasAccuracy()) obj.put("accuracy", loc.getAccuracy());
             float effSpeed = loc.hasSpeed() ? loc.getSpeed() : computedSpeedMps;
             obj.put("speed", Math.max(0f, effSpeed));
-            if (loc.hasBearing()) {
+            // Prefer live phone compass when stationary/walking; use GPS bearing when moving fast
+            if (compassHeadingDeg >= 0f && effSpeed < 3.0f) {
+                obj.put("heading", Math.round(compassHeadingDeg * 10f) / 10f);
+            } else if (loc.hasBearing()) {
                 obj.put("heading", loc.getBearing());
             } else if (computedBearingDeg >= 0f) {
                 obj.put("heading", computedBearingDeg);
+            } else if (compassHeadingDeg >= 0f) {
+                obj.put("heading", Math.round(compassHeadingDeg * 10f) / 10f);
             }
             obj.put("provider", loc.getProvider() != null ? loc.getProvider() : "gps");
             obj.put("steps", sessionSteps);

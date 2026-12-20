@@ -210,6 +210,7 @@
   let mapDragStart = null;
   let mapAnimFrame = null;
   let animatedPinPos = null; // { userId, lat, lng } for smooth live motion gliding
+  let animatedHeading = null; // { userId, deg } for smooth compass cone rotation
   const osmTileCache = new Map();
   let adminSocket = null;
   let noticeTimer = null;
@@ -824,17 +825,24 @@
       ctx.stroke();
     }
 
-    // 3. Directional heading cone (from GPS heading)
-    const headingDeg = selected.heading;
-    if (headingDeg != null && Number.isFinite(headingDeg)) {
-      const rad = ((headingDeg - 90) * Math.PI) / 180;
+    // 3. Directional heading cone (smoothly animated to match phone rotation)
+    const rawHeadingDeg = selected.heading;
+    if (rawHeadingDeg != null && Number.isFinite(rawHeadingDeg)) {
+      const targetDeg = ((rawHeadingDeg % 360) + 360) % 360;
+      if (!animatedHeading || animatedHeading.userId !== selected.userId) {
+        animatedHeading = { userId: selected.userId, deg: targetDeg };
+      } else {
+        const delta = ((targetDeg - animatedHeading.deg + 540) % 360) - 180;
+        animatedHeading.deg = ((animatedHeading.deg + delta * 0.22) % 360 + 360) % 360;
+      }
+      const rad = ((animatedHeading.deg - 90) * Math.PI) / 180;
       ctx.save();
       ctx.translate(curPt.x, curPt.y);
       ctx.rotate(rad);
-      ctx.fillStyle = 'rgba(37, 99, 235, 0.32)';
+      ctx.fillStyle = 'rgba(37, 99, 235, 0.34)';
       ctx.beginPath();
       ctx.moveTo(0, 0);
-      ctx.arc(0, 0, 32, -0.42, 0.42);
+      ctx.arc(0, 0, 34, -0.42, 0.42);
       ctx.closePath();
       ctx.fill();
       ctx.restore();
