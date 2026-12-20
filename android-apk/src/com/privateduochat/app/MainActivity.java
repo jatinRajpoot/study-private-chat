@@ -11,6 +11,9 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
@@ -69,6 +72,11 @@ public class MainActivity extends Activity {
     private GeolocationPermissions.Callback pendingGeoCallback;
     private String pendingGeoOrigin;
 
+    private LocationManager locationManager;
+    private LocationListener locationListener;
+    private boolean nativeLocationRequested = false;
+    private boolean nativeLocationActive = false;
+
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -102,6 +110,18 @@ public class MainActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (request != null && request.isForMainFrame() && request.getUrl() != null) {
+                    String urlStr = request.getUrl().toString();
+                    if (urlStr.startsWith("https://www.google.com/maps")
+                            || urlStr.startsWith("https://maps.google.com")
+                            || (urlStr.startsWith("https://www.openstreetmap.org/") && !urlStr.contains("/export/embed.html"))) {
+                        try {
+                            startActivity(new Intent(Intent.ACTION_VIEW, request.getUrl()));
+                            return true;
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
                 return false;
             }
 
@@ -482,6 +502,182 @@ public class MainActivity extends Activity {
         prefs.edit().putString(KEY_ACTIVE_PRESET, clean).apply();
     }
 
+    private void dispatchNativeLocation(Location loc) {
+        if (loc == null || webView == null) return;
+        runOnUiThread(() -> {
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("latitude", loc.getLatitude());
+                obj.put("longitude", loc.getLongitude());
+                if (loc.hasAccuracy()) obj.put("accuracy", loc.getAccuracy());
+                if (loc.hasSpeed()) obj.put("speed", loc.getSpeed());
+                if (loc.hasBearing()) obj.put("heading", loc.getBearing());
+                obj.put("status", "active");
+                obj.put("errorMessage", "");
+                obj.put("source", "android_native");
+                webView.evaluateJavascript(
+                        "if(window.onNativeLocationUpdate){window.onNativeLocationUpdate(" + obj.toString() + ");}",
+                        null
+                );
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private void dispatchNativeLocationStatus(String status, String errorMessage) {
+        if (webView == null) return;
+        runOnUiThread(() -> {
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("status", status != null ? status : "unknown");
+                obj.put("errorMessage", errorMessage != null ? errorMessage : "");
+                obj.put("source", "android_native");
+                webView.evaluateJavascript(
+                        "if(window.onNativeLocationUpdate){window.onNativeLocationUpdate(" + obj.toString() + ");}",
+                        null
+                );
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    @SuppressLint("MissingPermission")
+    private Location getBestLastKnownLocation(LocationManager lm) {
+        if (lm == null || !hasLocationPermissions()) return null;
+        Location best = null;
+        String[] providers = new String[]{
+                LocationManager.GPS_PROVIDER,
+                LocationManager.NETWORK_PROVIDER,
+                LocationManager.PASSIVE_PROVIDER
+        };
+        for (String provider : providers) {
+            try {
+                Location cand = lm.getLastKnownLocation(provider);
+                if (cand == null) continue;
+                if (best == null || cand.getTime() > best.getTime()) {
+                    best = cand;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return best;
+    }
+
+    @SuppressLint("MissingPermission")
+    private void startNativeLocationUpdates() {
+        nativeLocationRequested = true;
+        if (!allowLocation) {
+            stopNativeLocationUpdates(false);
+            dispatchNativeLocationStatus("blocked", "Location permission is blocked by admin");
+            return;
+        }
+        if (!hasLocationPermissions()) {
+            dispatchNativeLocationStatus("denied", "Location permission not granted on Android device");
+            requestAllAppPermissions();
+            return;
+        }
+        if (locationManager == null) {
+            locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+        }
+        if (locationManager == null) {
+            dispatchNativeLocationStatus("unavailable", "Location service unavailable on device");
+            return;
+        }
+
+        boolean gpsEnabled = false;
+        boolean netEnabled = false;
+        try {
+            gpsEnabled = locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER);
+        } catch (Exception ignored) {
+        }
+        try {
+            netEnabled = locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
+        } catch (Exception ignored) {
+        }
+
+        Location lastBest = getBestLastKnownLocation(locationManager);
+        if (lastBest != null) {
+            dispatchNativeLocation(lastBest);
+        }
+
+        if (!gpsEnabled && !netEnabled) {
+            dispatchNativeLocationStatus("unavailable", "Device GPS / Location is turned off");
+            return;
+        }
+
+        if (nativeLocationActive && locationListener != null) {
+            return;
+        }
+
+        locationListener = new LocationListener() {
+            @Override
+            public void onLocationChanged(Location location) {
+                dispatchNativeLocation(location);
+            }
+
+            @Override
+            public void onStatusChanged(String provider, int status, Bundle extras) {
+            }
+
+            @Override
+            public void onProviderEnabled(String provider) {
+            }
+
+            @Override
+            public void onProviderDisabled(String provider) {
+            }
+        };
+
+        try {
+            if (gpsEnabled) {
+                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 5000L, 5f, locationListener);
+            }
+            if (netEnabled) {
+                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 5000L, 10f, locationListener);
+            }
+            nativeLocationActive = true;
+        } catch (Exception e) {
+            dispatchNativeLocationStatus("unavailable", "Could not start GPS updates: " + e.getMessage());
+        }
+    }
+
+    private void stopNativeLocationUpdates(boolean clearRequested) {
+        if (clearRequested) {
+            nativeLocationRequested = false;
+        }
+        if (locationManager != null && locationListener != null) {
+            try {
+                locationManager.removeUpdates(locationListener);
+            } catch (Exception ignored) {
+            }
+        }
+        locationListener = null;
+        nativeLocationActive = false;
+    }
+
+    @SuppressLint("MissingPermission")
+    private void requestSingleNativeLocation() {
+        if (!allowLocation) {
+            dispatchNativeLocationStatus("blocked", "Location permission is blocked by admin");
+            return;
+        }
+        if (!hasLocationPermissions()) {
+            dispatchNativeLocationStatus("denied", "Location permission not granted on Android device");
+            requestAllAppPermissions();
+            return;
+        }
+        if (!nativeLocationActive) {
+            startNativeLocationUpdates();
+        }
+        if (locationManager == null) {
+            locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+        }
+        Location lastBest = getBestLastKnownLocation(locationManager);
+        if (lastBest != null) {
+            dispatchNativeLocation(lastBest);
+        }
+    }
+
     private class AndroidBridge {
         @JavascriptInterface
         public void syncConfig(final String jsonStr) {
@@ -499,11 +695,31 @@ public class MainActivity extends Activity {
                         allowLocation = perms.optBoolean("location", true);
                         allowPhoneCalls = perms.optBoolean("phoneCalls", true);
                         allowNotifications = perms.optBoolean("notifications", true);
+                        if (!allowLocation) {
+                            stopNativeLocationUpdates(false);
+                        } else if (nativeLocationRequested) {
+                            startNativeLocationUpdates();
+                        }
                         requestAllAppPermissions();
                     }
                 } catch (Exception ignored) {
                 }
             });
+        }
+
+        @JavascriptInterface
+        public void startLocationUpdates() {
+            runOnUiThread(MainActivity.this::startNativeLocationUpdates);
+        }
+
+        @JavascriptInterface
+        public void stopLocationUpdates() {
+            runOnUiThread(() -> stopNativeLocationUpdates(true));
+        }
+
+        @JavascriptInterface
+        public void requestSingleLocation() {
+            runOnUiThread(MainActivity.this::requestSingleNativeLocation);
         }
     }
 
@@ -526,6 +742,9 @@ public class MainActivity extends Activity {
                 pendingGeoCallback = null;
                 pendingGeoOrigin = null;
             }
+            if (nativeLocationRequested && allowLocation && hasLocationPermissions()) {
+                startNativeLocationUpdates();
+            }
         }
     }
 
@@ -546,6 +765,15 @@ public class MainActivity extends Activity {
             webView.clearCache(false);
             webView.evaluateJavascript("if(window.AppUpdater){window.AppUpdater.checkNow();}", null);
         }
+        if (nativeLocationRequested && allowLocation && hasLocationPermissions()) {
+            startNativeLocationUpdates();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopNativeLocationUpdates(true);
+        super.onDestroy();
     }
 
     @Override

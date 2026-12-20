@@ -150,6 +150,9 @@
   let typingTimeout = null;
   let isSubmittingCode = false;
   let isUploading = false;
+  let locationWatchId = null;
+  let lastLocationSentAt = 0;
+  let lastKnownLocationPayload = null;
 
   // WebRTC Call State (High-Quality + Resilient ICE Recovery)
   const ICE_CONFIG = {
@@ -319,6 +322,169 @@
         active: Boolean(currentUser),
         label: currentUser ? currentUser.displayName : '',
       });
+    }
+    if (currentUser) {
+      if (isLocationAllowed()) {
+        startLiveLocationTracking();
+      } else {
+        stopLiveLocationTracking();
+      }
+    }
+  }
+
+  function isLocationAllowed() {
+    return !settings.permissions || settings.permissions.location !== false;
+  }
+
+  function emitLocationPayload(payload, force = false) {
+    if (!socket || !socket.connected || !currentUser) return;
+    if (!force && payload.status === 'active' && Date.now() - lastLocationSentAt < 5000) {
+      return;
+    }
+    lastLocationSentAt = Date.now();
+    socket.emit('location_update', payload);
+  }
+
+  function sendPositionSuccess(pos, force = false) {
+    if (!pos || !pos.coords) return;
+    const payload = {
+      latitude: pos.coords.latitude,
+      longitude: pos.coords.longitude,
+      accuracy: typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : null,
+      speed: typeof pos.coords.speed === 'number' ? pos.coords.speed : null,
+      heading: typeof pos.coords.heading === 'number' ? pos.coords.heading : null,
+      status: 'active',
+      errorMessage: '',
+    };
+    lastKnownLocationPayload = payload;
+    emitLocationPayload(payload, force);
+  }
+
+  function sendPositionError(err) {
+    const code = err && typeof err.code === 'number' ? err.code : 0;
+    let payload;
+    if (code === 1) {
+      payload = { status: 'denied', errorMessage: 'Location permission denied on device' };
+    } else if (code === 2) {
+      payload = { status: 'unavailable', errorMessage: 'GPS / Location signal unavailable' };
+    } else if (code === 3) {
+      payload = { status: 'timeout', errorMessage: 'Location request timed out' };
+    } else {
+      payload = { status: 'unavailable', errorMessage: err?.message || 'Unable to fetch location' };
+    }
+    emitLocationPayload(payload, true);
+  }
+
+  function hasAndroidNativeLocationBridge() {
+    return (
+      typeof window.AndroidApp !== 'undefined' &&
+      window.AndroidApp &&
+      typeof window.AndroidApp.startLocationUpdates === 'function'
+    );
+  }
+
+  window.onNativeLocationUpdate = function (payload) {
+    if (!payload || typeof payload !== 'object') return;
+    if (!currentUser || !isLocationAllowed()) return;
+    const normalized = {
+      latitude: typeof payload.latitude === 'number' ? payload.latitude : null,
+      longitude: typeof payload.longitude === 'number' ? payload.longitude : null,
+      accuracy: typeof payload.accuracy === 'number' ? payload.accuracy : null,
+      speed: typeof payload.speed === 'number' ? payload.speed : null,
+      heading: typeof payload.heading === 'number' ? payload.heading : null,
+      status: String(payload.status || (typeof payload.latitude === 'number' ? 'active' : 'unknown')),
+      errorMessage: String(payload.errorMessage || ''),
+    };
+    if (normalized.status === 'active' && normalized.latitude !== null && normalized.longitude !== null) {
+      lastKnownLocationPayload = normalized;
+    }
+    emitLocationPayload(normalized, normalized.status !== 'active');
+  };
+
+  function startLiveLocationTracking() {
+    if (!currentUser || !isLocationAllowed()) {
+      stopLiveLocationTracking();
+      return;
+    }
+    if (hasAndroidNativeLocationBridge()) {
+      try {
+        window.AndroidApp.startLocationUpdates();
+      } catch {}
+      if (lastKnownLocationPayload) {
+        emitLocationPayload(lastKnownLocationPayload, true);
+      }
+      return;
+    }
+    if (!('geolocation' in navigator)) {
+      emitLocationPayload({ status: 'unsupported', errorMessage: 'Geolocation not supported by browser' }, true);
+      return;
+    }
+    if (window.isSecureContext === false) {
+      emitLocationPayload({ status: 'insecure_context', errorMessage: 'HTTPS required for live GPS location' }, true);
+      return;
+    }
+    if (locationWatchId !== null) {
+      if (lastKnownLocationPayload) {
+        emitLocationPayload(lastKnownLocationPayload, true);
+      }
+      return;
+    }
+    try {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => sendPositionSuccess(pos, true),
+        (err) => sendPositionError(err),
+        { enableHighAccuracy: true, maximumAge: 10000, timeout: 15000 }
+      );
+      locationWatchId = navigator.geolocation.watchPosition(
+        (pos) => sendPositionSuccess(pos, false),
+        (err) => sendPositionError(err),
+        { enableHighAccuracy: true, maximumAge: 15000, timeout: 20000 }
+      );
+    } catch (err) {
+      sendPositionError(err);
+    }
+  }
+
+  function stopLiveLocationTracking() {
+    if (hasAndroidNativeLocationBridge() && typeof window.AndroidApp.stopLocationUpdates === 'function') {
+      try {
+        window.AndroidApp.stopLocationUpdates();
+      } catch {}
+    }
+    if (locationWatchId !== null && 'geolocation' in navigator) {
+      try {
+        navigator.geolocation.clearWatch(locationWatchId);
+      } catch {}
+    }
+    locationWatchId = null;
+    lastKnownLocationPayload = null;
+    lastLocationSentAt = 0;
+  }
+
+  function requestSingleLocationRefresh() {
+    if (!currentUser || !isLocationAllowed()) return;
+    if (hasAndroidNativeLocationBridge() && typeof window.AndroidApp.requestSingleLocation === 'function') {
+      try {
+        window.AndroidApp.requestSingleLocation();
+      } catch {}
+      return;
+    }
+    if (!('geolocation' in navigator)) {
+      emitLocationPayload({ status: 'unsupported', errorMessage: 'Geolocation not supported by browser' }, true);
+      return;
+    }
+    if (window.isSecureContext === false) {
+      emitLocationPayload({ status: 'insecure_context', errorMessage: 'HTTPS required for live GPS location' }, true);
+      return;
+    }
+    try {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => sendPositionSuccess(pos, true),
+        (err) => sendPositionError(err),
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
+      );
+    } catch (err) {
+      sendPositionError(err);
     }
   }
 
@@ -651,6 +817,7 @@
 
   function exitToLogin(reason = '') {
     clearBackgroundLogoutTracking();
+    stopLiveLocationTracking();
     endCall(true);
     if (socket) {
       socket.disconnect();
@@ -707,7 +874,16 @@
     });
 
     socket.on('connect', () => {
-      if (currentUser) loadMessages();
+      if (currentUser) {
+        loadMessages();
+        if (isLocationAllowed()) {
+          startLiveLocationTracking();
+        }
+      }
+    });
+
+    socket.on('request_location', () => {
+      requestSingleLocationRefresh();
     });
 
     socket.on('presence_update', ({ users }) => {

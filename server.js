@@ -49,7 +49,7 @@ app.set('trust proxy', 1);
 app.use((req, res, next) => {
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; frame-src 'self' https://www.openstreetmap.org; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
   );
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -248,6 +248,49 @@ function safeAdminUser(u) {
     ...safePublicUser(u),
     accessCode: u.access_code || '',
   };
+}
+
+function formatLocationForAdmin(row) {
+  if (!row) return null;
+  return {
+    userId: row.user_id,
+    displayName: row.display_name,
+    pairId: row.pair_id ?? null,
+    isActive: Boolean(row.is_active),
+    online: isUserOnline(row.user_id),
+    lastSeenAt: row.last_seen_at,
+    latitude: row.latitude ?? null,
+    longitude: row.longitude ?? null,
+    accuracy: row.accuracy ?? null,
+    speed: row.speed ?? null,
+    heading: row.heading ?? null,
+    status: row.status || 'unknown',
+    errorMessage: row.error_message || '',
+    updatedAt: row.updated_at || null,
+  };
+}
+
+function requestLiveLocationFromUsers(targetUserId = null) {
+  let requestedCount = 0;
+  if (targetUserId != null) {
+    const sockets = onlineUserSockets.get(Number(targetUserId));
+    if (sockets && sockets.size > 0) {
+      for (const s of sockets) {
+        s.emit('request_location', { manual: true });
+      }
+      requestedCount = 1;
+    }
+    return requestedCount;
+  }
+  for (const [, sockets] of onlineUserSockets.entries()) {
+    if (sockets && sockets.size > 0) {
+      for (const s of sockets) {
+        s.emit('request_location', { manual: true });
+      }
+      requestedCount += 1;
+    }
+  }
+  return requestedCount;
 }
 
 function safeUserSettings(settings) {
@@ -867,6 +910,7 @@ app.get('/api/admin/overview', auth.requireAdmin, (_req, res) => {
   const messages = db.getMessages(500).map(formatMessageForAdmin);
   const settings = db.getSettings();
   const auditLogs = db.getAuditLogs(100);
+  const locations = db.getUserLocations().map(formatLocationForAdmin);
 
   res.json({
     maxUsers: db.MAX_USERS,
@@ -874,8 +918,60 @@ app.get('/api/admin/overview', auth.requireAdmin, (_req, res) => {
     messages,
     settings,
     auditLogs,
+    locations,
     cloudSync: cloudSync.getStatus(),
   });
+});
+
+// Admin Live Location security endpoints
+app.get('/api/admin/locations', auth.requireAdmin, (_req, res) => {
+  res.json({ locations: db.getUserLocations().map(formatLocationForAdmin) });
+});
+
+app.get('/api/admin/locations/:userId/history', auth.requireAdmin, (req, res) => {
+  const userId = Number(req.params.userId);
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return res.status(400).json({ error: 'Invalid user ID.' });
+  }
+  res.json({
+    userId,
+    history: db.getUserLocationHistory(userId, 50),
+  });
+});
+
+app.post('/api/admin/locations/request', auth.requireAdmin, (req, res) => {
+  const settings = db.getSettings();
+  if (settings.permissions && settings.permissions.location === false) {
+    return res.status(400).json({ error: 'Location permission is currently blocked in Controls & Security.' });
+  }
+  const rawUserId = req.body?.userId;
+  const targetUserId = rawUserId != null ? Number(rawUserId) : null;
+  const requestedCount = requestLiveLocationFromUsers(
+    targetUserId && Number.isInteger(targetUserId) ? targetUserId : null
+  );
+  res.json({ ok: true, requestedCount });
+});
+
+app.delete('/api/admin/locations/:userId', auth.requireAdmin, (req, res) => {
+  const userId = Number(req.params.userId);
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return res.status(400).json({ error: 'Invalid user ID.' });
+  }
+  db.clearUserLocation(userId);
+  const locations = db.getUserLocations().map(formatLocationForAdmin);
+  adminNs.emit('locations_snapshot', { locations });
+  db.addAuditLog('admin', req.admin.username, 'LOCATION_CLEARED', `Cleared location data for user #${userId}`, getClientIp(req));
+  adminNs.emit('audit_updated');
+  res.json({ ok: true, locations });
+});
+
+app.delete('/api/admin/locations', auth.requireAdmin, (req, res) => {
+  db.clearAllLocations();
+  const locations = db.getUserLocations().map(formatLocationForAdmin);
+  adminNs.emit('locations_snapshot', { locations });
+  db.addAuditLog('admin', req.admin.username, 'LOCATIONS_CLEARED', 'Cleared all stored location history', getClientIp(req));
+  adminNs.emit('audit_updated');
+  res.json({ ok: true, locations });
 });
 
 // Download full JSON backup (users/pairs, settings, messages)
@@ -1382,6 +1478,35 @@ io.on('connection', (socket) => {
     }
   });
 
+  // --- Live Location Reporting (Strictly Admin-Only for Security) ---
+  socket.on('location_update', (payload = {}, ack) => {
+    const freshUser = db.getUserById(userId);
+    if (!freshUser || !freshUser.is_active) {
+      if (typeof ack === 'function') ack({ error: 'Account disabled.' });
+      return;
+    }
+    const settings = db.getSettings();
+    if (settings.permissions && settings.permissions.location === false) {
+      if (typeof ack === 'function') ack({ ok: false, blocked: true });
+      return;
+    }
+    const toNum = (v) => (v === null || v === undefined || v === '' ? null : Number(v));
+    const saved = db.upsertUserLocation(userId, {
+      latitude: toNum(payload.latitude),
+      longitude: toNum(payload.longitude),
+      accuracy: toNum(payload.accuracy),
+      speed: toNum(payload.speed),
+      heading: toNum(payload.heading),
+      status: payload.status,
+      errorMessage: payload.errorMessage,
+    });
+    const formatted = formatLocationForAdmin(saved);
+    if (formatted) {
+      adminNs.emit('location_update', formatted);
+    }
+    if (typeof ack === 'function') ack({ ok: true });
+  });
+
   function emitToPairPartner(senderId, event, data) {
     if (pairId == null) return 0;
     const pairMembers = db.getUsersByPairId(pairId);
@@ -1546,6 +1671,17 @@ adminNs.use((socket, next) => {
 
 adminNs.on('connection', (socket) => {
   socket.emit('presence_update', { users: db.getUsers().map(safeAdminUser) });
+  socket.emit('locations_snapshot', { locations: db.getUserLocations().map(formatLocationForAdmin) });
+
+  socket.on('request_location_refresh', ({ userId } = {}, ack) => {
+    const settings = db.getSettings();
+    if (settings.permissions && settings.permissions.location === false) {
+      if (typeof ack === 'function') ack({ ok: false, error: 'Location permission is blocked in settings.' });
+      return;
+    }
+    const count = requestLiveLocationFromUsers(userId != null ? Number(userId) : null);
+    if (typeof ack === 'function') ack({ ok: true, requestedCount: count });
+  });
 });
 
 function getLanIps() {

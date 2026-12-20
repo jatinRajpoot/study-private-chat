@@ -84,6 +84,7 @@
     <nav class="tabs">
       <button class="tab-btn active" data-tab="users">Users (<span id="userCountBadge">0</span>)</button>
       <button class="tab-btn" data-tab="chat">Live Chat Monitor (<span id="msgCountBadge">0</span>)</button>
+      <button class="tab-btn" data-tab="location">📍 Live Location (<span id="locationCountBadge">0</span>)</button>
       <button class="tab-btn" data-tab="settings">Controls &amp; Security</button>
       <button class="tab-btn" data-tab="logs">Activity Logs</button>
     </nav>
@@ -170,6 +171,77 @@
           </div>
         </div>
         <div id="adminMessagesList" class="admin-messages"></div>
+      </div>
+    </section>
+
+    <!-- TAB: LIVE LOCATION (SECURITY) -->
+    <section id="tab-location" class="tab-panel hidden">
+      <div class="card" style="margin-bottom: 16px;">
+        <div class="card-header">
+          <div>
+            <h2>📍 Live Location Monitor (Security)</h2>
+            <div class="partner-sub">Real-time GPS &amp; last known location of connected users (Admin-only)</div>
+          </div>
+          <div class="header-actions">
+            <span id="locationPermStatusPill" class="pill pill-green">Location Allowed</span>
+            <button id="refreshAllLocationsBtn" type="button" class="btn btn-primary btn-sm">🔄 Refresh All Online</button>
+            <button id="clearAllLocationsBtn" type="button" class="btn btn-danger btn-sm">Clear Location Data</button>
+          </div>
+        </div>
+        <div id="locationBlockedBanner" class="alert alert-error hidden" style="margin-top: 10px;">
+          Location permission is currently <strong>Blocked</strong> in Controls &amp; Security. Enable it there to receive live GPS updates.
+        </div>
+      </div>
+
+      <div class="location-layout">
+        <div class="card">
+          <div class="card-header">
+            <h2>Users Location Status</h2>
+            <span id="liveLocationsPill" class="pill pill-gray">0 Live</span>
+          </div>
+          <div id="locationsList"></div>
+        </div>
+
+        <div class="location-map-col">
+          <div class="card" style="margin-bottom: 16px;">
+            <div class="card-header">
+              <div>
+                <h2 id="selectedMapTitle">Live Map View</h2>
+                <div id="selectedMapSubtitle" class="partner-sub">Select a user with coordinates to inspect on map</div>
+              </div>
+              <div id="selectedMapActions" class="header-actions hidden">
+                <a id="selectedGoogleMapsLink" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">Google Maps ↗</a>
+                <a id="selectedOsmLink" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-sm">OSM ↗</a>
+              </div>
+            </div>
+            <div id="locationMapEmpty" class="location-map-empty">
+              <div style="font-size: 36px; margin-bottom: 8px;">📍</div>
+              <strong>No live coordinates selected yet</strong>
+              <p class="partner-sub" style="max-width: 380px; margin: 6px auto 0;">
+                When an online user allows location permission on HTTPS (or localhost), their live pin appears here automatically.
+              </p>
+            </div>
+            <div id="locationMapFrameWrap" class="location-map-wrap hidden">
+              <iframe
+                id="locationMapIframe"
+                title="Live User Location Map"
+                loading="lazy"
+                referrerpolicy="no-referrer"
+              ></iframe>
+            </div>
+            <div id="selectedLocationMeta" class="location-meta-bar hidden"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 id="locationHistoryTitle">Recent Location Trail</h2>
+              <span id="locationHistoryCount" class="pill pill-gray">0 points</span>
+            </div>
+            <div id="locationHistoryList" class="location-history-list">
+              <p class="partner-sub">Select a user to view their recent location trail.</p>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 

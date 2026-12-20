@@ -77,6 +77,27 @@
   const auditLogsBody = document.getElementById('auditLogsBody');
   const refreshLogsBtn = document.getElementById('refreshLogsBtn');
 
+  // Live Location DOM
+  const locationCountBadge = document.getElementById('locationCountBadge');
+  const locationPermStatusPill = document.getElementById('locationPermStatusPill');
+  const locationBlockedBanner = document.getElementById('locationBlockedBanner');
+  const refreshAllLocationsBtn = document.getElementById('refreshAllLocationsBtn');
+  const clearAllLocationsBtn = document.getElementById('clearAllLocationsBtn');
+  const liveLocationsPill = document.getElementById('liveLocationsPill');
+  const locationsList = document.getElementById('locationsList');
+  const selectedMapTitle = document.getElementById('selectedMapTitle');
+  const selectedMapSubtitle = document.getElementById('selectedMapSubtitle');
+  const selectedMapActions = document.getElementById('selectedMapActions');
+  const selectedGoogleMapsLink = document.getElementById('selectedGoogleMapsLink');
+  const selectedOsmLink = document.getElementById('selectedOsmLink');
+  const locationMapEmpty = document.getElementById('locationMapEmpty');
+  const locationMapFrameWrap = document.getElementById('locationMapFrameWrap');
+  const locationMapIframe = document.getElementById('locationMapIframe');
+  const selectedLocationMeta = document.getElementById('selectedLocationMeta');
+  const locationHistoryTitle = document.getElementById('locationHistoryTitle');
+  const locationHistoryCount = document.getElementById('locationHistoryCount');
+  const locationHistoryList = document.getElementById('locationHistoryList');
+
   const editModal = document.getElementById('editModal');
   const editUserForm = document.getElementById('editUserForm');
   const editUserAlert = document.getElementById('editUserAlert');
@@ -173,7 +194,10 @@
     messages: [],
     settings: { chatLocked: false, allowUploads: true, appTitle: 'Private Duo Chat' },
     auditLogs: [],
+    locations: [],
   };
+  let selectedLocationUserId = null;
+  let lastRenderedMapKey = '';
   let adminSocket = null;
   let noticeTimer = null;
 
@@ -361,7 +385,12 @@
         kickBtn.textContent = 'Force Logout';
         kickBtn.addEventListener('click', () => forceLogoutUser(u));
 
-        actions.append(copyBtn, editBtn, toggleBtn, kickBtn);
+        const locBtn = document.createElement('button');
+        locBtn.className = 'btn btn-outline btn-sm';
+        locBtn.textContent = '📍 Location';
+        locBtn.addEventListener('click', () => openUserLocationTab(u.id));
+
+        actions.append(copyBtn, editBtn, toggleBtn, kickBtn, locBtn);
         card.appendChild(actions);
         groupEl.appendChild(card);
       }
@@ -494,6 +523,15 @@
     setPermBtn(togglePermPhoneBtn, perms.phoneCalls !== false);
     setPermBtn(togglePermNotifBtn, perms.notifications !== false);
 
+    const locAllowed = perms.location !== false;
+    if (locationPermStatusPill) {
+      locationPermStatusPill.textContent = locAllowed ? 'Location Allowed' : 'Location Blocked';
+      locationPermStatusPill.className = `pill ${locAllowed ? 'pill-green' : 'pill-red'}`;
+    }
+    if (locationBlockedBanner) {
+      locationBlockedBanner.classList.toggle('hidden', locAllowed);
+    }
+
     const studyEnabled = state.settings.studyCodeEnabled !== false;
     toggleStudyCodeBtn.textContent = studyEnabled ? 'Enabled' : 'Disabled';
     toggleStudyCodeBtn.className = `btn btn-sm ${studyEnabled ? 'btn-primary' : 'btn-outline'}`;
@@ -566,14 +604,279 @@
       .replace(/"/g, '&quot;');
   }
 
+  function hasValidCoords(loc) {
+    return (
+      loc &&
+      typeof loc.latitude === 'number' &&
+      Number.isFinite(loc.latitude) &&
+      typeof loc.longitude === 'number' &&
+      Number.isFinite(loc.longitude)
+    );
+  }
+
+  function buildOsmEmbedUrl(lat, lng) {
+    const delta = 0.008;
+    const bbox = `${(lng - delta).toFixed(6)},${(lat - delta).toFixed(6)},${(lng + delta).toFixed(6)},${(lat + delta).toFixed(6)}`;
+    return `https://www.openstreetmap.org/export/embed.html?bbox=${encodeURIComponent(bbox)}&layer=mapnik&marker=${encodeURIComponent(`${lat},${lng}`)}`;
+  }
+
+  function buildGoogleMapsUrl(lat, lng) {
+    return `https://www.google.com/maps?q=${encodeURIComponent(`${lat},${lng}`)}`;
+  }
+
+  function buildOsmDirectUrl(lat, lng) {
+    return `https://www.openstreetmap.org/?mlat=${encodeURIComponent(lat)}&mlon=${encodeURIComponent(lng)}#map=16/${encodeURIComponent(lat)}/${encodeURIComponent(lng)}`;
+  }
+
+  function openUserLocationTab(userId) {
+    selectedLocationUserId = userId;
+    document.querySelectorAll('.tab-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === 'location');
+    });
+    document.querySelectorAll('.tab-panel').forEach((p) => {
+      p.classList.toggle('hidden', p.id !== 'tab-location');
+    });
+    renderLocations();
+    loadLocationHistory(userId);
+  }
+
+  function getLocationStatusInfo(loc) {
+    const hasCoords = hasValidCoords(loc);
+    if (loc.online && hasCoords && loc.status === 'active') {
+      return { label: 'Live GPS', pillClass: 'pill-green', isLive: true };
+    }
+    if (loc.status === 'denied') {
+      return { label: 'Permission Denied', pillClass: 'pill-red', isLive: false };
+    }
+    if (loc.status === 'insecure_context') {
+      return { label: 'HTTPS Required', pillClass: 'pill-red', isLive: false };
+    }
+    if (loc.status === 'unsupported') {
+      return { label: 'Unsupported', pillClass: 'pill-red', isLive: false };
+    }
+    if (loc.status === 'timeout' || loc.status === 'unavailable') {
+      return { label: hasCoords ? 'Last Known (GPS Weak)' : 'GPS Unavailable', pillClass: 'pill-amber', isLive: false };
+    }
+    if (hasCoords) {
+      return { label: 'Last Known', pillClass: 'pill-amber', isLive: false };
+    }
+    return { label: loc.online ? 'Waiting for GPS...' : 'No Data', pillClass: 'pill-gray', isLive: false };
+  }
+
+  function renderSelectedLocationMap() {
+    if (!locationMapEmpty || !locationMapFrameWrap || !locationMapIframe) return;
+    const locations = Array.isArray(state.locations) ? state.locations : [];
+    let selected = locations.find((l) => l.userId === selectedLocationUserId) || null;
+    if (!selected) {
+      selected =
+        locations.find((l) => l.online && hasValidCoords(l)) ||
+        locations.find((l) => hasValidCoords(l)) ||
+        null;
+      if (selected) selectedLocationUserId = selected.userId;
+    }
+
+    if (!selected || !hasValidCoords(selected)) {
+      lastRenderedMapKey = '';
+      selectedMapTitle.textContent = selected ? `${selected.displayName} — No Coordinates Yet` : 'Live Map View';
+      selectedMapSubtitle.textContent = selected
+        ? (selected.errorMessage || 'Waiting for user device to share GPS coordinates')
+        : 'Select a user with coordinates to inspect on map';
+      selectedMapActions.classList.add('hidden');
+      locationMapFrameWrap.classList.add('hidden');
+      selectedLocationMeta.classList.add('hidden');
+      locationMapEmpty.classList.remove('hidden');
+      return;
+    }
+
+    const statusInfo = getLocationStatusInfo(selected);
+    const latStr = selected.latitude.toFixed(6);
+    const lngStr = selected.longitude.toFixed(6);
+    const mapKey = `${selected.userId}:${latStr},${lngStr}`;
+
+    selectedMapTitle.textContent = `${selected.displayName} ${selected.pairId ? `(Pair #${selected.pairId})` : ''}`;
+    selectedMapSubtitle.textContent = `${statusInfo.label} • Updated ${formatDateTime(selected.updatedAt)}`;
+    selectedGoogleMapsLink.href = buildGoogleMapsUrl(selected.latitude, selected.longitude);
+    selectedOsmLink.href = buildOsmDirectUrl(selected.latitude, selected.longitude);
+    selectedMapActions.classList.remove('hidden');
+    locationMapEmpty.classList.add('hidden');
+    locationMapFrameWrap.classList.remove('hidden');
+
+    if (lastRenderedMapKey !== mapKey) {
+      lastRenderedMapKey = mapKey;
+      locationMapIframe.src = buildOsmEmbedUrl(selected.latitude, selected.longitude);
+    }
+
+    const accText = selected.accuracy != null ? `±${Math.round(selected.accuracy)}m` : 'N/A';
+    const speedText = selected.speed != null && selected.speed > 0 ? `${(selected.speed * 3.6).toFixed(1)} km/h` : 'Stationary';
+    selectedLocationMeta.innerHTML = `
+      <span><strong>Coords:</strong> <code>${escapeHtml(latStr)}, ${escapeHtml(lngStr)}</code></span>
+      <span><strong>Accuracy:</strong> ${escapeHtml(accText)}</span>
+      <span><strong>Speed:</strong> ${escapeHtml(speedText)}</span>
+      <span><strong>Updated:</strong> ${escapeHtml(formatDateTime(selected.updatedAt))}</span>
+    `;
+    selectedLocationMeta.classList.remove('hidden');
+  }
+
+  function renderLocations() {
+    if (!locationsList) return;
+    const locations = Array.isArray(state.locations) ? state.locations : [];
+    const liveCount = locations.filter((l) => l.online && hasValidCoords(l) && l.status === 'active').length;
+    const withCoordsCount = locations.filter((l) => hasValidCoords(l)).length;
+
+    if (locationCountBadge) locationCountBadge.textContent = String(liveCount || withCoordsCount);
+    if (liveLocationsPill) {
+      liveLocationsPill.textContent = `${liveCount} Live • ${withCoordsCount} Located`;
+      liveLocationsPill.className = `pill ${liveCount > 0 ? 'pill-green' : 'pill-gray'}`;
+    }
+
+    locationsList.innerHTML = '';
+    if (locations.length === 0) {
+      locationsList.innerHTML = '<p class="partner-sub">No users created yet.</p>';
+      renderSelectedLocationMap();
+      return;
+    }
+
+    for (const loc of locations) {
+      const card = document.createElement('div');
+      const isSelected = loc.userId === selectedLocationUserId;
+      card.className = `user-card location-user-card${isSelected ? ' location-user-card-active' : ''}`;
+
+      const statusInfo = getLocationStatusInfo(loc);
+      const hasCoords = hasValidCoords(loc);
+      const coordsLine = hasCoords
+        ? `<code>${loc.latitude.toFixed(6)}, ${loc.longitude.toFixed(6)}</code>${loc.accuracy != null ? ` · ±${Math.round(loc.accuracy)}m` : ''}`
+        : `<span class="partner-sub">${escapeHtml(loc.errorMessage || 'No coordinates recorded yet')}</span>`;
+
+      card.innerHTML = `
+        <div class="user-card-top">
+          <div>
+            <strong>${escapeHtml(loc.displayName)}</strong>
+            ${loc.pairId ? `<span class="pill pill-gray" style="margin-left:6px;font-size:11px;padding:1px 7px;">Pair #${escapeHtml(loc.pairId)}</span>` : ''}
+            <div style="margin: 6px 0 4px; font-size: 13px;">${coordsLine}</div>
+            <div class="partner-sub">
+              ${loc.online ? '🟢 Online' : '⚫ Offline'} · Updated: ${escapeHtml(formatDateTime(loc.updatedAt))}
+            </div>
+          </div>
+          <span class="pill ${statusInfo.pillClass}">${statusInfo.isLive ? '<span class="live-pulse-dot"></span>' : ''}${escapeHtml(statusInfo.label)}</span>
+        </div>
+      `;
+
+      const actions = document.createElement('div');
+      actions.className = 'user-actions';
+
+      const mapBtn = document.createElement('button');
+      mapBtn.className = `btn btn-sm ${isSelected ? 'btn-primary' : 'btn-outline'}`;
+      mapBtn.textContent = hasCoords ? '🗺️ View Map' : 'Inspect';
+      mapBtn.addEventListener('click', () => {
+        selectedLocationUserId = loc.userId;
+        renderLocations();
+        loadLocationHistory(loc.userId);
+      });
+
+      const refreshBtn = document.createElement('button');
+      refreshBtn.className = 'btn btn-outline btn-sm';
+      refreshBtn.textContent = '🔄 Ping';
+      refreshBtn.disabled = !loc.online;
+      refreshBtn.title = loc.online ? 'Request fresh GPS update from user' : 'User is offline';
+      refreshBtn.addEventListener('click', () => requestLocationRefresh(loc.userId, loc.displayName));
+
+      actions.append(mapBtn, refreshBtn);
+
+      if (hasCoords) {
+        const gmapsLink = document.createElement('a');
+        gmapsLink.className = 'btn btn-outline btn-sm';
+        gmapsLink.href = buildGoogleMapsUrl(loc.latitude, loc.longitude);
+        gmapsLink.target = '_blank';
+        gmapsLink.rel = 'noopener noreferrer';
+        gmapsLink.textContent = 'Google Maps ↗';
+        actions.appendChild(gmapsLink);
+      }
+
+      card.appendChild(actions);
+      locationsList.appendChild(card);
+    }
+
+    renderSelectedLocationMap();
+  }
+
+  async function loadLocationHistory(userId) {
+    if (!locationHistoryList || !userId) return;
+    const loc = (state.locations || []).find((l) => l.userId === userId);
+    if (locationHistoryTitle) {
+      locationHistoryTitle.textContent = loc ? `Recent Trail — ${loc.displayName}` : 'Recent Location Trail';
+    }
+    try {
+      const res = await fetch(`/api/admin/locations/${userId}/history`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const history = Array.isArray(data.history) ? data.history : [];
+      if (locationHistoryCount) {
+        locationHistoryCount.textContent = `${history.length} ${history.length === 1 ? 'point' : 'points'}`;
+      }
+      if (history.length === 0) {
+        locationHistoryList.innerHTML = '<p class="partner-sub">No location trail recorded for this user yet.</p>';
+        return;
+      }
+      locationHistoryList.innerHTML = history
+        .map((pt) => {
+          const latStr = Number(pt.latitude).toFixed(6);
+          const lngStr = Number(pt.longitude).toFixed(6);
+          const acc = pt.accuracy != null ? `±${Math.round(pt.accuracy)}m` : '';
+          const gUrl = buildGoogleMapsUrl(pt.latitude, pt.longitude);
+          return `
+            <div class="location-history-row">
+              <div>
+                <code>${escapeHtml(latStr)}, ${escapeHtml(lngStr)}</code>
+                ${acc ? `<span class="partner-sub" style="margin-left:6px;">${escapeHtml(acc)}</span>` : ''}
+                <div class="partner-sub">${escapeHtml(formatDateTime(pt.created_at))}</div>
+              </div>
+              <a href="${escapeHtml(gUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-sm">Maps ↗</a>
+            </div>
+          `;
+        })
+        .join('');
+    } catch {}
+  }
+
+  async function requestLocationRefresh(userId = null, label = '') {
+    try {
+      const res = await fetch('/api/admin/locations/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(userId != null ? { userId } : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showNotice(data.error || 'Could not request location refresh.');
+        return;
+      }
+      if (data.requestedCount === 0) {
+        showNotice(label ? `"${label}" is currently offline.` : 'No online users to refresh right now.');
+      } else {
+        showNotice(
+          label
+            ? `Requested live GPS refresh from "${label}".`
+            : `Requested live GPS refresh from ${data.requestedCount} online user(s).`
+        );
+      }
+    } catch {
+      showNotice('Failed to contact server for location refresh.');
+    }
+  }
+
   async function loadOverview() {
     const res = await fetch('/api/admin/overview');
     if (!res.ok) return false;
     state = await res.json();
+    state.locations = Array.isArray(state.locations) ? state.locations : [];
     renderUsers();
     renderMessages();
     renderSettings();
     renderLogs();
+    renderLocations();
+    if (selectedLocationUserId) {
+      loadLocationHistory(selectedLocationUserId);
+    }
     return true;
   }
 
@@ -594,7 +897,64 @@
 
     adminSocket.on('presence_update', ({ users }) => {
       state.users = users;
+      if (Array.isArray(state.locations)) {
+        const byId = new Map(users.map((u) => [u.id, u]));
+        state.locations = state.locations
+          .filter((l) => byId.has(l.userId))
+          .map((l) => {
+            const u = byId.get(l.userId);
+            return {
+              ...l,
+              displayName: u.displayName,
+              pairId: u.pairId,
+              isActive: u.isActive,
+              online: u.online,
+              lastSeenAt: u.lastSeenAt,
+            };
+          });
+        for (const u of users) {
+          if (!state.locations.some((l) => l.userId === u.id)) {
+            state.locations.push({
+              userId: u.id,
+              displayName: u.displayName,
+              pairId: u.pairId,
+              isActive: u.isActive,
+              online: u.online,
+              lastSeenAt: u.lastSeenAt,
+              latitude: null,
+              longitude: null,
+              accuracy: null,
+              speed: null,
+              heading: null,
+              status: 'unknown',
+              errorMessage: '',
+              updatedAt: null,
+            });
+          }
+        }
+      }
       renderUsers();
+      renderLocations();
+    });
+
+    adminSocket.on('locations_snapshot', ({ locations }) => {
+      state.locations = Array.isArray(locations) ? locations : [];
+      renderLocations();
+    });
+
+    adminSocket.on('location_update', (loc) => {
+      if (!loc || !loc.userId) return;
+      if (!Array.isArray(state.locations)) state.locations = [];
+      const idx = state.locations.findIndex((l) => l.userId === loc.userId);
+      if (idx !== -1) {
+        state.locations[idx] = loc;
+      } else {
+        state.locations.push(loc);
+      }
+      renderLocations();
+      if (selectedLocationUserId === loc.userId && hasValidCoords(loc)) {
+        loadLocationHistory(loc.userId);
+      }
     });
 
     adminSocket.on('new_message', (msg) => {
@@ -966,6 +1326,26 @@
   });
 
   refreshLogsBtn.addEventListener('click', refreshLogs);
+
+  refreshAllLocationsBtn?.addEventListener('click', () => {
+    requestLocationRefresh(null);
+  });
+
+  clearAllLocationsBtn?.addEventListener('click', async () => {
+    if (!confirm('Clear all stored live location coordinates and history?')) return;
+    const res = await fetch('/api/admin/locations', { method: 'DELETE' });
+    if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      state.locations = Array.isArray(data.locations) ? data.locations : [];
+      lastRenderedMapKey = '';
+      renderLocations();
+      if (locationHistoryList) {
+        locationHistoryList.innerHTML = '<p class="partner-sub">Location history cleared.</p>';
+      }
+      if (locationHistoryCount) locationHistoryCount.textContent = '0 points';
+      showNotice('Cleared all stored location data.');
+    }
+  });
 
   if (cloudSyncNowBtn) {
     cloudSyncNowBtn.addEventListener('click', async () => {

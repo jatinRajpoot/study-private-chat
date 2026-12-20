@@ -99,8 +99,34 @@ db.exec(`
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS user_locations (
+    user_id INTEGER PRIMARY KEY,
+    latitude REAL,
+    longitude REAL,
+    accuracy REAL,
+    speed REAL,
+    heading REAL,
+    status TEXT NOT NULL DEFAULT 'unknown',
+    error_message TEXT DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS location_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    latitude REAL NOT NULL,
+    longitude REAL NOT NULL,
+    accuracy REAL,
+    speed REAL,
+    heading REAL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
   CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
   CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_location_history_user_time ON location_history(user_id, id DESC);
 `);
 
 // Migrate existing tables if newer columns are missing
@@ -981,6 +1007,153 @@ function deleteStudyNote(id) {
   return result.changes > 0;
 }
 
+// --- Live Locations (Security / Admin Only) ---
+function upsertUserLocation(userId, payload = {}) {
+  const existing = db.prepare('SELECT * FROM user_locations WHERE user_id = ?').get(userId);
+  const hasCoords =
+    typeof payload.latitude === 'number' &&
+    Number.isFinite(payload.latitude) &&
+    payload.latitude >= -90 &&
+    payload.latitude <= 90 &&
+    typeof payload.longitude === 'number' &&
+    Number.isFinite(payload.longitude) &&
+    payload.longitude >= -180 &&
+    payload.longitude <= 180;
+
+  const lat = hasCoords ? payload.latitude : (existing?.latitude ?? null);
+  const lng = hasCoords ? payload.longitude : (existing?.longitude ?? null);
+  const accuracy =
+    hasCoords && typeof payload.accuracy === 'number' && Number.isFinite(payload.accuracy) && payload.accuracy >= 0
+      ? payload.accuracy
+      : hasCoords
+        ? null
+        : (existing?.accuracy ?? null);
+  const speed =
+    hasCoords && typeof payload.speed === 'number' && Number.isFinite(payload.speed) && payload.speed >= 0
+      ? payload.speed
+      : hasCoords
+        ? null
+        : (existing?.speed ?? null);
+  const heading =
+    hasCoords && typeof payload.heading === 'number' && Number.isFinite(payload.heading) && payload.heading >= 0
+      ? payload.heading
+      : hasCoords
+        ? null
+        : (existing?.heading ?? null);
+
+  const allowedStatuses = ['active', 'denied', 'unavailable', 'timeout', 'unsupported', 'insecure_context', 'blocked', 'unknown'];
+  const rawStatus = String(payload.status || (hasCoords ? 'active' : 'unknown')).toLowerCase();
+  const status = allowedStatuses.includes(rawStatus) ? rawStatus : (hasCoords ? 'active' : 'unknown');
+  const errorMessage = String(payload.errorMessage || '').slice(0, 200);
+
+  db.prepare(
+    `INSERT INTO user_locations (user_id, latitude, longitude, accuracy, speed, heading, status, error_message, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(user_id) DO UPDATE SET
+       latitude = excluded.latitude,
+       longitude = excluded.longitude,
+       accuracy = excluded.accuracy,
+       speed = excluded.speed,
+       heading = excluded.heading,
+       status = excluded.status,
+       error_message = excluded.error_message,
+       updated_at = datetime('now')`
+  ).run(userId, lat, lng, accuracy, speed, heading, status, errorMessage);
+
+  if (hasCoords) {
+    const lastHist = db
+      .prepare('SELECT id, latitude, longitude, created_at FROM location_history WHERE user_id = ? ORDER BY id DESC LIMIT 1')
+      .get(userId);
+    const shouldAppend =
+      !lastHist ||
+      Math.abs(lastHist.latitude - lat) > 0.00005 ||
+      Math.abs(lastHist.longitude - lng) > 0.00005 ||
+      Date.now() - Date.parse(lastHist.created_at.replace(' ', 'T') + 'Z') > 30000;
+
+    if (shouldAppend) {
+      db.prepare(
+        'INSERT INTO location_history (user_id, latitude, longitude, accuracy, speed, heading) VALUES (?, ?, ?, ?, ?, ?)'
+      ).run(userId, lat, lng, accuracy, speed, heading);
+
+      // Keep only the latest 50 history points per user
+      db.prepare(
+        `DELETE FROM location_history
+         WHERE user_id = ? AND id NOT IN (
+           SELECT id FROM location_history WHERE user_id = ? ORDER BY id DESC LIMIT 50
+         )`
+      ).run(userId, userId);
+    }
+  }
+
+  return getUserLocationById(userId);
+}
+
+function getUserLocationById(userId) {
+  return db
+    .prepare(
+      `SELECT u.id AS user_id,
+              u.display_name,
+              u.pair_id,
+              u.is_active,
+              u.last_seen_at,
+              l.latitude,
+              l.longitude,
+              l.accuracy,
+              l.speed,
+              l.heading,
+              COALESCE(l.status, 'unknown') AS status,
+              COALESCE(l.error_message, '') AS error_message,
+              l.updated_at
+       FROM users u
+       LEFT JOIN user_locations l ON l.user_id = u.id
+       WHERE u.id = ?`
+    )
+    .get(userId);
+}
+
+function getUserLocations() {
+  return db
+    .prepare(
+      `SELECT u.id AS user_id,
+              u.display_name,
+              u.pair_id,
+              u.is_active,
+              u.last_seen_at,
+              l.latitude,
+              l.longitude,
+              l.accuracy,
+              l.speed,
+              l.heading,
+              COALESCE(l.status, 'unknown') AS status,
+              COALESCE(l.error_message, '') AS error_message,
+              l.updated_at
+       FROM users u
+       LEFT JOIN user_locations l ON l.user_id = u.id
+       ORDER BY u.pair_id ASC, u.id ASC`
+    )
+    .all();
+}
+
+function getUserLocationHistory(userId, limit = 30) {
+  return db
+    .prepare(
+      'SELECT id, user_id, latitude, longitude, accuracy, speed, heading, created_at FROM location_history WHERE user_id = ? ORDER BY id DESC LIMIT ?'
+    )
+    .all(userId, limit);
+}
+
+function clearUserLocation(userId) {
+  db.prepare('DELETE FROM user_locations WHERE user_id = ?').run(userId);
+  db.prepare('DELETE FROM location_history WHERE user_id = ?').run(userId);
+  notifyWrite(false);
+}
+
+function clearAllLocations() {
+  db.prepare('DELETE FROM user_locations').run();
+  db.prepare('DELETE FROM location_history').run();
+  notifyWrite(true);
+}
+
 module.exports = {
   MAX_USERS,
   DB_PATH,
@@ -1028,4 +1201,10 @@ module.exports = {
   createStudyNote,
   updateStudyNote,
   deleteStudyNote,
+  upsertUserLocation,
+  getUserLocationById,
+  getUserLocations,
+  getUserLocationHistory,
+  clearUserLocation,
+  clearAllLocations,
 };
