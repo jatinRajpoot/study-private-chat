@@ -663,25 +663,70 @@
     return (toDeg(Math.atan2(y, x)) + 360) % 360;
   }
 
+  let webKalman = null; // { lat, lng, variance, at }
+
+  function applyWebKalmanFilter(rawLat, rawLng, rawAcc, now) {
+    const acc = typeof rawAcc === 'number' && Number.isFinite(rawAcc) && rawAcc > 0 ? Math.max(3, rawAcc) : 25;
+    if (!webKalman) {
+      webKalman = { lat: rawLat, lng: rawLng, variance: acc * acc, at: now };
+      return { lat: rawLat, lng: rawLng, acc };
+    }
+    const dtMs = Math.max(0, now - webKalman.at);
+    const jumpMeters = haversineMetersClient(webKalman.lat, webKalman.lng, rawLat, rawLng);
+    if (dtMs > 120000 || jumpMeters > 250) {
+      webKalman = { lat: rawLat, lng: rawLng, variance: acc * acc, at: now };
+      return { lat: rawLat, lng: rawLng, acc };
+    }
+    if (dtMs > 0) {
+      const qMps = 1.6;
+      webKalman.variance += (dtMs / 1000) * qMps * qMps;
+      webKalman.at = now;
+    }
+    const k = webKalman.variance / (webKalman.variance + acc * acc);
+    webKalman.lat += k * (rawLat - webKalman.lat);
+    webKalman.lng += k * (rawLng - webKalman.lng);
+    webKalman.variance = Math.max(9, (1 - k) * webKalman.variance);
+    return {
+      lat: webKalman.lat,
+      lng: webKalman.lng,
+      acc: Math.round(Math.sqrt(webKalman.variance) * 10) / 10,
+    };
+  }
+
   function sendPositionSuccess(pos, force = false) {
     if (!pos || !pos.coords) return;
     const now = Date.now();
-    const lat = pos.coords.latitude;
-    const lng = pos.coords.longitude;
-    const acc = typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : null;
+    const rawLat = pos.coords.latitude;
+    const rawLng = pos.coords.longitude;
+    const rawAcc = typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : null;
 
-    // Filter out sudden coarse jumps when we recently had a tight high-accuracy fix
+    // Protect tight high-accuracy fixes from coarse regressions (for 45s)
     if (
-      !force &&
       lastWebGoodFix &&
-      acc !== null &&
+      rawAcc !== null &&
       lastWebGoodFix.accuracy !== null &&
-      lastWebGoodFix.accuracy <= 30 &&
-      acc > 120 &&
-      now - lastWebGoodFix.at < 12000
+      lastWebGoodFix.accuracy <= 25 &&
+      rawAcc > 60 &&
+      now - lastWebGoodFix.at < 45000
     ) {
       return;
     }
+    if (
+      !force &&
+      lastWebGoodFix &&
+      rawAcc !== null &&
+      lastWebGoodFix.accuracy !== null &&
+      lastWebGoodFix.accuracy <= 45 &&
+      rawAcc > 120 &&
+      now - lastWebGoodFix.at < 90000
+    ) {
+      return;
+    }
+
+    const smoothed = applyWebKalmanFilter(rawLat, rawLng, rawAcc, now);
+    const lat = smoothed.lat;
+    const lng = smoothed.lng;
+    const acc = smoothed.acc;
 
     let speed = typeof pos.coords.speed === 'number' && Number.isFinite(pos.coords.speed) && pos.coords.speed >= 0
       ? pos.coords.speed
@@ -855,7 +900,7 @@
             sendPositionError(err);
           }
         },
-        { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 }
       );
     } catch (err) {
       sendPositionError(err);

@@ -88,6 +88,10 @@ public class BackgroundLocationService extends Service {
     private LocationListener locationListener;
     private Location bestCurrentLocation;
     private Location previousMotionLocation;
+    private double kalmanLat = Double.NaN;
+    private double kalmanLng = Double.NaN;
+    private float kalmanVariance = -1f;
+    private long kalmanTimestampMs = 0L;
     private float computedSpeedMps = 0f;
     private float computedBearingDeg = -1f;
     private String lastDispatchedMotionState = "stationary";
@@ -432,11 +436,12 @@ public class BackgroundLocationService extends Service {
             @Override
             public void onLocationChanged(Location location) {
                 if (isBetterLocation(location, bestCurrentLocation)) {
-                    updateDerivedMotionFromLocation(location);
-                    bestCurrentLocation = location;
-                    String nextMotion = computeMotionState(location, computeStepCadence());
+                    Location smoothed = applyKalmanFilter(location);
+                    updateDerivedMotionFromLocation(smoothed);
+                    bestCurrentLocation = smoothed;
+                    String nextMotion = computeMotionState(smoothed, computeStepCadence());
                     boolean motionChanged = !nextMotion.equals(lastDispatchedMotionState);
-                    dispatchLocation(location, motionChanged, motionChanged);
+                    dispatchLocation(smoothed, motionChanged, motionChanged);
                 }
             }
 
@@ -455,10 +460,18 @@ public class BackgroundLocationService extends Service {
 
         try {
             if (gpsEnabled) {
-                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 2500L, 2f, locationListener, Looper.getMainLooper());
+                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, locationListener, Looper.getMainLooper());
+            }
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    if (locationManager.isProviderEnabled("fused")) {
+                        locationManager.requestLocationUpdates("fused", 1500L, 0f, locationListener, Looper.getMainLooper());
+                    }
+                } catch (Exception ignored) {
+                }
             }
             if (netEnabled) {
-                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 4000L, 3f, locationListener, Looper.getMainLooper());
+                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 0f, locationListener, Looper.getMainLooper());
             }
             locationUpdatesActive = true;
         } catch (Exception e) {
@@ -523,33 +536,85 @@ public class BackgroundLocationService extends Service {
         return "stationary";
     }
 
+    private Location applyKalmanFilter(Location raw) {
+        if (raw == null) return null;
+        float acc = raw.hasAccuracy() && raw.getAccuracy() > 0f ? Math.max(3f, raw.getAccuracy()) : 25f;
+        long nowMs = raw.getTime() > 0L ? raw.getTime() : System.currentTimeMillis();
+
+        if (kalmanVariance < 0f || Double.isNaN(kalmanLat) || Double.isNaN(kalmanLng)) {
+            kalmanLat = raw.getLatitude();
+            kalmanLng = raw.getLongitude();
+            kalmanVariance = acc * acc;
+            kalmanTimestampMs = nowMs;
+            return raw;
+        }
+
+        long dtMs = Math.max(0L, nowMs - kalmanTimestampMs);
+        // Reset filter on large jump (> 250m) or long gap (> 2 min)
+        float[] distOut = new float[1];
+        Location.distanceBetween(kalmanLat, kalmanLng, raw.getLatitude(), raw.getLongitude(), distOut);
+        if (dtMs > 120000L || distOut[0] > 250f) {
+            kalmanLat = raw.getLatitude();
+            kalmanLng = raw.getLongitude();
+            kalmanVariance = acc * acc;
+            kalmanTimestampMs = nowMs;
+            return raw;
+        }
+
+        if (dtMs > 0L) {
+            float qMps = computedSpeedMps > 2.0f ? Math.min(15f, computedSpeedMps * 1.3f) : 1.5f;
+            kalmanVariance += (dtMs / 1000f) * qMps * qMps;
+            kalmanTimestampMs = nowMs;
+        }
+
+        float k = kalmanVariance / (kalmanVariance + acc * acc);
+        kalmanLat += k * (raw.getLatitude() - kalmanLat);
+        kalmanLng += k * (raw.getLongitude() - kalmanLng);
+        kalmanVariance = Math.max(9f, (1f - k) * kalmanVariance);
+
+        Location filtered = new Location(raw);
+        filtered.setLatitude(kalmanLat);
+        filtered.setLongitude(kalmanLng);
+        filtered.setAccuracy((float) Math.sqrt(kalmanVariance));
+        return filtered;
+    }
+
     private boolean isBetterLocation(Location candidate, Location currentBest) {
         if (candidate == null) return false;
         if (currentBest == null) return true;
 
+        float candAcc = candidate.hasAccuracy() ? candidate.getAccuracy() : 100f;
+        float currAcc = currentBest.hasAccuracy() ? currentBest.getAccuracy() : 100f;
         long timeDelta = candidate.getTime() - currentBest.getTime();
-        boolean isSignificantlyNewer = timeDelta > 15000L;
+        String candProv = candidate.getProvider() != null ? candidate.getProvider() : "";
+        String currProv = currentBest.getProvider() != null ? currentBest.getProvider() : "";
+        boolean currIsFine = "gps".equals(currProv) || "fused".equals(currProv);
+        boolean candIsFine = "gps".equals(candProv) || "fused".equals(candProv);
+
+        // Reject very coarse outliers when we already have a decent fix
+        if (candAcc > 120f && currAcc < 45f && timeDelta < 90000L) {
+            return false;
+        }
+        // Protect tight GPS/Fused fix from being overwritten by coarse Network fix for 45s
+        if (currIsFine && !candIsFine && currAcc <= 25f && candAcc > 35f && timeDelta < 45000L) {
+            return false;
+        }
+
+        boolean isSignificantlyNewer = timeDelta > 30000L;
         boolean isSignificantlyOlder = timeDelta < -15000L;
         boolean isNewer = timeDelta > 0;
 
         if (isSignificantlyNewer) return true;
         if (isSignificantlyOlder) return false;
 
-        int accuracyDelta = (int) (candidate.getAccuracy() - currentBest.getAccuracy());
+        int accuracyDelta = (int) (candAcc - currAcc);
         boolean isMoreAccurate = accuracyDelta < 0;
-        boolean isSignificantlyLessAccurate = accuracyDelta > 35;
-
-        String candProv = candidate.getProvider() != null ? candidate.getProvider() : "";
-        String currProv = currentBest.getProvider() != null ? currentBest.getProvider() : "";
+        boolean isSignificantlyLessAccurate = accuracyDelta > 25;
         boolean isSameProvider = candProv.equals(currProv);
-
-        if ("gps".equals(currProv) && !"gps".equals(candProv) && Math.abs(timeDelta) < 12000L && accuracyDelta > 10) {
-            return false;
-        }
 
         if (isMoreAccurate) return true;
         if (isNewer && !isSignificantlyLessAccurate) return true;
-        return isNewer && isSameProvider && accuracyDelta <= 60;
+        return isNewer && isSameProvider && accuracyDelta <= 40;
     }
 
     private void startStepSensor() {
