@@ -56,29 +56,34 @@
   <!-- STUDY AI AGENT VIEW (Default Landing Screen) -->
   <div id="studyView" class="study-ai-shell">
     <header class="study-ai-header">
-      <div class="study-ai-brand">
-        <div class="study-ai-avatar" aria-hidden="true">🎓</div>
-        <div>
-          <h1>Study AI Agent</h1>
-          <div class="partner-sub">Personal Study Tutor • Explain, Solve, Quiz &amp; Summarize</div>
+      <div class="study-ai-header-top">
+        <div class="study-ai-brand">
+          <div class="study-ai-avatar" aria-hidden="true">🎓</div>
+          <div class="study-ai-brand-text">
+            <h1>Study AI Agent</h1>
+            <div class="partner-sub">Personal Study Tutor • Explain, Solve, Quiz &amp; Summarize</div>
+          </div>
+        </div>
+        <div class="study-ai-top-right">
+          <div class="theme-switcher theme-switcher-compact" role="group" aria-label="Color theme">
+            <button type="button" class="theme-pill active" data-theme-option="dark" aria-pressed="true" title="Dark Theme">
+              <span class="theme-dot theme-dot-dark"></span>
+              <span class="theme-pill-label">Dark</span>
+            </button>
+            <button type="button" class="theme-pill" data-theme-option="sky-blue" aria-pressed="false" title="Sky Blue Theme">
+              <span class="theme-dot theme-dot-blue"></span>
+              <span class="theme-pill-label">Sky Blue</span>
+            </button>
+            <button type="button" class="theme-pill" data-theme-option="sky-green" aria-pressed="false" title="Sky Green Theme">
+              <span class="theme-dot theme-dot-green"></span>
+              <span class="theme-pill-label">Sky Green</span>
+            </button>
+          </div>
+          <button id="studyLogoutBtn" type="button" class="btn btn-danger btn-sm">Logout</button>
         </div>
       </div>
 
       <div class="header-actions study-ai-header-actions">
-        <div class="theme-switcher" role="group" aria-label="Color theme">
-          <button type="button" class="theme-pill active" data-theme-option="dark" aria-pressed="true" title="Dark Theme">
-            <span class="theme-dot theme-dot-dark"></span>
-            <span class="theme-pill-label">Dark</span>
-          </button>
-          <button type="button" class="theme-pill" data-theme-option="sky-blue" aria-pressed="false" title="Sky Blue Theme">
-            <span class="theme-dot theme-dot-blue"></span>
-            <span class="theme-pill-label">Sky Blue</span>
-          </button>
-          <button type="button" class="theme-pill" data-theme-option="sky-green" aria-pressed="false" title="Sky Green Theme">
-            <span class="theme-dot theme-dot-green"></span>
-            <span class="theme-pill-label">Sky Green</span>
-          </button>
-        </div>
         <span id="studyAiProviderPill" class="pill pill-green">Built-in Tutor</span>
         <select id="studySubjectSelect" class="study-ai-select" aria-label="Study Subject">
           <option value="All Subjects">All Subjects</option>
@@ -93,7 +98,6 @@
         </select>
         <button id="studyAiConfigBtn" type="button" class="btn btn-outline btn-sm hidden" title="Connect Gemini / OpenAI / Groq API Key">⚙️ AI Key</button>
         <button id="studyNewChatBtn" type="button" class="btn btn-outline btn-sm">New Chat</button>
-        <button id="studyLogoutBtn" type="button" class="btn btn-danger btn-sm">Logout</button>
       </div>
     </header>
 
