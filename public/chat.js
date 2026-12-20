@@ -623,6 +623,7 @@
     settings = data.settings || settings;
 
     applySettings();
+    requestNotificationPermissionIfAllowed();
     renderRoomsBar();
     renderPartnerHeader();
 
@@ -740,11 +741,17 @@
         }
         if (currentUser && msg.sender_id !== currentUser.id) {
           socket.emit('mark_read', { peerId: activeRoom === 'dm' ? activePeerId : null });
+          if (document.hidden || !document.hasFocus()) {
+            showDiscreetNotification('message');
+          }
         }
       } else if (currentUser && msg.sender_id !== currentUser.id) {
         const key = msg.recipient_id ? String(msg.sender_id) : 'group';
         unreadCounts[key] = (unreadCounts[key] || 0) + 1;
         renderRoomsBar();
+        if (document.hidden || !document.hasFocus()) {
+          showDiscreetNotification('message');
+        }
       }
     });
 
@@ -822,6 +829,9 @@
       incomingCallSub.textContent = caller ? `From ${caller.displayName}` : 'Private Call';
       incomingCallModal.classList.remove('hidden');
       startRingtone();
+      if (document.hidden || !document.hasFocus()) {
+        showDiscreetNotification('call');
+      }
       applySettings();
     });
 
@@ -2032,6 +2042,79 @@
   });
 
   // ==========================================
+  // DISCREET NOTIFICATIONS (CLICK -> STUDY AREA)
+  // ==========================================
+  function areNotificationsAllowedByAdmin() {
+    return !settings.permissions || settings.permissions.notifications !== false;
+  }
+
+  function requestNotificationPermissionIfAllowed() {
+    if (!areNotificationsAllowedByAdmin()) return;
+    if (typeof Notification === 'undefined') return;
+    if (Notification.permission === 'default') {
+      try {
+        Notification.requestPermission().catch(() => {});
+      } catch {}
+    }
+  }
+
+  function openStudyFromNotification() {
+    // Immediately switch to Study Area for security (hides private chat)
+    if (currentUser) {
+      chatView.classList.add('hidden');
+      loginView.classList.add('hidden');
+      if (window.DuoSecurity) {
+        window.DuoSecurity.configure({ active: false });
+      }
+    }
+    enterStudyMode();
+  }
+
+  async function showDiscreetNotification(kind = 'message') {
+    if (!areNotificationsAllowedByAdmin()) return;
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+
+    const title = settings.appTitle || 'Study';
+    const isCall = kind === 'call';
+    const options = {
+      body: isCall ? 'Important study reminder — tap to open' : 'New study update available',
+      icon: `/icon.svg?v=${encodeURIComponent(settings.appIconPreset || 'study')}`,
+      badge: `/icon.svg?v=${encodeURIComponent(settings.appIconPreset || 'study')}`,
+      tag: isCall ? 'study-call-alert' : 'study-msg-alert',
+      renotify: true,
+      requireInteraction: isCall,
+      data: { openView: 'study' },
+    };
+
+    try {
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.ready;
+        if (reg && typeof reg.showNotification === 'function') {
+          await reg.showNotification(title, options);
+          return;
+        }
+      }
+    } catch {}
+
+    try {
+      const n = new Notification(title, options);
+      n.onclick = () => {
+        try { window.focus(); } catch {}
+        openStudyFromNotification();
+        n.close();
+      };
+    } catch {}
+  }
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      if (event.data && event.data.type === 'OPEN_STUDY_FROM_NOTIFICATION') {
+        openStudyFromNotification();
+      }
+    });
+  }
+
+  // ==========================================
   // AUTO-LOGOUT AFTER 30s IN BACKGROUND / RECENTS
   // ==========================================
   const BG_LOGOUT_MS = 30 * 1000;
@@ -2142,6 +2225,16 @@
       return;
     }
     clearBackgroundLogoutTracking();
+
+    // If opened by clicking a notification (?view=study), go straight to Study Area for security
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('view') === 'study') {
+      try {
+        window.history.replaceState({}, '', '/');
+      } catch {}
+      enterStudyMode();
+      return;
+    }
 
     try {
       const res = await fetch('/api/auth/me', {

@@ -48,3 +48,23 @@ self.addEventListener('message', (event) => {
     self.skipWaiting();
   }
 });
+
+// Clicking any notification always opens the Study Area directly for security
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = '/?view=study';
+
+  event.waitUntil(
+    self.clients
+      .matchAll({ type: 'window', includeUncontrolled: true })
+      .then((clientList) => {
+        for (const client of clientList) {
+          if (client.url.startsWith(self.location.origin)) {
+            client.postMessage({ type: 'OPEN_STUDY_FROM_NOTIFICATION' });
+            return client.focus();
+          }
+        }
+        return self.clients.openWindow(targetUrl);
+      })
+  );
+});
