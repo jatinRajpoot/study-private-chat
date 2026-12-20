@@ -204,6 +204,7 @@ body {
 .theme-pill {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   padding: 5px 10px;
   border: none;
@@ -224,7 +225,7 @@ body {
 .theme-pill.active {
   background: var(--surface);
   color: var(--accent-text);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
 }
 
 .theme-dot {
@@ -247,12 +248,20 @@ body {
   background: linear-gradient(135deg, #059669 0%, #34d399 100%);
 }
 
+.theme-switcher-compact {
+  gap: 2px;
+  padding: 3px;
+}
+
 .theme-switcher-compact .theme-pill-label {
   display: none;
 }
 
 .theme-switcher-compact .theme-pill {
-  padding: 6px 8px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  gap: 0;
 }
 
 /* ============================================================
@@ -576,7 +585,21 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
+}
+
+.partner-info > div:not(.avatar) {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.partner-name,
+.partner-sub {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .avatar {
@@ -2129,10 +2152,39 @@ body.shield-active .chat-header {
    ============================================================ */
 @media (max-width: 640px) {
   .chat-header {
-    padding: 10px 12px;
+    padding: 10px 10px;
+    gap: 8px;
+  }
+  .chat-header .partner-info {
+    gap: 8px;
+  }
+  .chat-header .avatar {
+    width: 36px;
+    height: 36px;
+    border-radius: 11px;
+  }
+  .chat-header .avatar-initial {
+    font-size: 16px;
+  }
+  .chat-header .partner-name {
+    font-size: 14px;
+  }
+  .chat-header .partner-sub {
+    font-size: 11px;
   }
   .header-actions {
-    gap: 6px;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .chat-header .btn-icon {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    padding: 0;
+  }
+  .chat-header .btn-sm {
+    padding: 6px 10px;
+    font-size: 12px;
   }
   .composer {
     gap: 6px;
@@ -2182,8 +2234,19 @@ body.shield-active .chat-header {
   .theme-pill-label {
     display: none;
   }
+  .theme-switcher {
+    gap: 2px;
+    padding: 2px;
+  }
   .theme-pill {
-    padding: 6px 8px;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    gap: 0;
+  }
+  .theme-dot {
+    width: 10px;
+    height: 10px;
   }
 }
 
