@@ -68,6 +68,7 @@ public class MainActivity extends Activity {
     private boolean allowPhoneCalls = true;
     private boolean allowNotifications = true;
     private boolean bgLocationPromptedThisSession = false;
+    private boolean isActivityResumed = false;
 
     private WebView webView;
     private final BackgroundLocationService.ForegroundCallback serviceLocationCallback = json -> {
@@ -780,10 +781,14 @@ public class MainActivity extends Activity {
             return;
         }
         persistAuthCookie();
-        BackgroundLocationService.setForegroundState(true, serviceLocationCallback);
-        startBackgroundLocationService(BackgroundLocationService.ACTION_START);
+        if (isActivityResumed) {
+            BackgroundLocationService.setForegroundState(true, serviceLocationCallback);
+            startBackgroundLocationService(BackgroundLocationService.ACTION_START);
+        }
         nativeLocationActive = true;
-        requestBackgroundLocationIfNeeded();
+        if (isActivityResumed) {
+            requestBackgroundLocationIfNeeded();
+        }
     }
 
     private void stopNativeLocationUpdates(boolean clearRequested) {
@@ -815,8 +820,10 @@ public class MainActivity extends Activity {
             return;
         }
         persistAuthCookie();
-        BackgroundLocationService.setForegroundState(true, serviceLocationCallback);
-        startBackgroundLocationService(BackgroundLocationService.ACTION_PING);
+        if (isActivityResumed) {
+            BackgroundLocationService.setForegroundState(true, serviceLocationCallback);
+            startBackgroundLocationService(BackgroundLocationService.ACTION_PING);
+        }
     }
 
     private class AndroidBridge {
@@ -912,6 +919,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        isActivityResumed = true;
         BackgroundLocationService.setForegroundState(true, serviceLocationCallback);
         persistAuthCookie();
         if (webView != null) {
@@ -925,6 +933,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        isActivityResumed = false;
         persistAuthCookie();
         BackgroundLocationService.setForegroundState(false, null);
         super.onPause();
@@ -932,6 +941,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        isActivityResumed = false;
         persistAuthCookie();
         BackgroundLocationService.setForegroundState(false, null);
         // Keep BackgroundLocationService running if user is logged in and location is allowed

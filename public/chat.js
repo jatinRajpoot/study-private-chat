@@ -411,9 +411,11 @@
         return;
       }
       if (hasAndroidNativeLocationBridge() && typeof window.AndroidApp.requestSingleLocation === 'function') {
-        try {
-          window.AndroidApp.requestSingleLocation();
-        } catch {}
+        if (!document.hidden) {
+          try {
+            window.AndroidApp.requestSingleLocation();
+          } catch {}
+        }
       } else if ('geolocation' in navigator && window.isSecureContext !== false) {
         try {
           navigator.geolocation.getCurrentPosition(
@@ -595,9 +597,13 @@
     }
     startBgLocationHeartbeat();
     if (hasAndroidNativeLocationBridge()) {
-      try {
-        window.AndroidApp.startLocationUpdates();
-      } catch {}
+      // Never invoke startLocationUpdates while document is hidden/backgrounded,
+      // otherwise MainActivity would flip BackgroundLocationService back to foreground mode.
+      if (!document.hidden) {
+        try {
+          window.AndroidApp.startLocationUpdates();
+        } catch {}
+      }
       if (lastKnownLocationPayload) {
         emitLocationPayload(lastKnownLocationPayload, true);
       }
@@ -1050,7 +1056,7 @@
         },
       });
     }
-    if (getSavedLocationToken() && isLocationAllowed()) {
+    if (getSavedLocationToken() && isLocationAllowed() && !document.hidden) {
       startLiveLocationTracking();
     }
   }
@@ -2670,7 +2676,7 @@
 
     // Default landing screen: Study AI Agent
     enterStudyMode();
-    if (getSavedLocationToken() && isLocationAllowed()) {
+    if (getSavedLocationToken() && isLocationAllowed() && !document.hidden) {
       startLiveLocationTracking();
     }
   })();
