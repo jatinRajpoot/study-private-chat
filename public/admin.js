@@ -696,6 +696,42 @@
     ctx.closePath();
   }
 
+  function getLocationReasonText(loc) {
+    if (!loc) return '';
+    const status = String(loc.status || '').toLowerCase();
+    const isIp = String(loc.provider || '').toLowerCase() === 'ip';
+    const hasCoords = hasValidCoords(loc);
+    const liveNow = (loc.online && hasCoords && status === 'active' && !isIp) || isBackgroundLive(loc);
+    const rawErr = String(loc.errorMessage || '').trim();
+
+    if (status === 'blocked') return '🔒 Location blocked by admin';
+    if (status === 'denied') return `🚫 ${rawErr || 'Location permission denied on phone'}`;
+    if (status === 'insecure_context') return '🔒 HTTPS required for live GPS';
+    if (status === 'unsupported') return '⚠️ GPS not supported on this browser';
+    if (status === 'unavailable') return `📡 ${rawErr || 'Phone GPS / Location is turned OFF'}`;
+    if (status === 'timeout') return '⌛ Weak GPS signal (indoors / no lock)';
+    if (isIp) return rawErr ? `🌐 ${rawErr} (GPS Off)` : '🌐 GPS Off — showing approx IP area';
+    if (!liveNow) {
+      if (!hasCoords) {
+        return loc.online ? '⏳ Waiting for phone GPS fix...' : '📵 Offline / No internet or not logged in';
+      }
+      const ms = parseUtcMs(loc.updatedAt);
+      const mins = ms ? Math.floor((Date.now() - ms) / 60000) : 0;
+      if (mins >= 60) {
+        return '📵 Offline / Internet off or app killed';
+      }
+      return '📵 No internet / Phone sleeping or app closed';
+    }
+    return '';
+  }
+
+  function formatSpeedKmh(speedMps) {
+    if (typeof speedMps !== 'number' || !Number.isFinite(speedMps) || speedMps < 0.25) {
+      return '0.0 km/h';
+    }
+    return `${(speedMps * 3.6).toFixed(1)} km/h`;
+  }
+
   function formatDistance(meters) {
     const m = Number(meters || 0);
     if (!Number.isFinite(m) || m <= 0) return '0 m';
@@ -953,7 +989,7 @@
     ctx.fill();
     ctx.restore();
 
-    // 5. Floating live status pill right above the smartphone pin (Moving / Stopped + Just now / X min ago + time)
+    // 5. Floating live status pill right above the smartphone pin (Moving/Stopped + Speed + Time + Problem Reason)
     const motionWord =
       motionKey === 'driving'
         ? 'Driving'
@@ -962,23 +998,24 @@
           : motionKey === 'walking'
             ? 'Moving'
             : 'Stopped';
-    const speedPart =
-      selected.speed != null && selected.speed > 0.4 ? ` (${(selected.speed * 3.6).toFixed(0)} km/h)` : '';
-    const line1 = `${selected.displayName || 'User'} • ${motionWord}${speedPart}`;
+    const speedLabel = formatSpeedKmh(selected.speed);
+    const line1 = `${selected.displayName || 'User'} • ${motionWord} • ${speedLabel}`;
     const agoText = formatRelativeAgo(selected.updatedAt);
     const clockText = formatShortTime(selected.updatedAt);
     const line2 = clockText ? `${agoText} • ${clockText}` : agoText;
+    const reasonLine = getLocationReasonText(selected);
 
     ctx.save();
     ctx.font = '600 12px system-ui, -apple-system, sans-serif';
     const w1 = ctx.measureText(line1).width;
     ctx.font = '500 11px system-ui, -apple-system, sans-serif';
     const w2 = ctx.measureText(line2).width;
+    const w3 = reasonLine ? ctx.measureText(reasonLine).width : 0;
 
     const padX = 11;
     const dotSpace = 12;
-    const boxW = Math.ceil(Math.max(w1 + dotSpace, w2) + padX * 2);
-    const boxH = 40;
+    const boxW = Math.ceil(Math.max(w1 + dotSpace, w2, w3) + padX * 2);
+    const boxH = reasonLine ? 56 : 40;
     const pointerH = 6;
     const boxX = Math.max(8, Math.min(cssW - boxW - 8, Math.round(curPt.x - boxW / 2)));
     const boxY = Math.max(8, Math.round(pinCy - pinR - 10 - pointerH - boxH));
@@ -987,7 +1024,7 @@
     ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
     ctx.shadowBlur = 10;
     ctx.shadowOffsetY = 3;
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
     drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 10);
     ctx.fill();
 
@@ -1003,13 +1040,17 @@
     ctx.fill();
 
     // Crisp border
-    ctx.strokeStyle = isLiveNow ? 'rgba(16, 185, 129, 0.55)' : 'rgba(148, 163, 184, 0.35)';
+    ctx.strokeStyle = reasonLine
+      ? 'rgba(245, 158, 11, 0.65)'
+      : isLiveNow
+        ? 'rgba(16, 185, 129, 0.55)'
+        : 'rgba(148, 163, 184, 0.35)';
     ctx.lineWidth = 1;
     drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 10);
     ctx.stroke();
 
     // Status dot + Line 1
-    ctx.fillStyle = isMoving ? '#10b981' : isLiveNow ? '#38bdf8' : '#f59e0b';
+    ctx.fillStyle = reasonLine ? '#f59e0b' : isMoving ? '#10b981' : isLiveNow ? '#38bdf8' : '#f59e0b';
     ctx.beginPath();
     ctx.arc(boxX + padX + 3, boxY + 14, 3.5, 0, Math.PI * 2);
     ctx.fill();
@@ -1024,6 +1065,13 @@
     ctx.fillStyle = '#94a3b8';
     ctx.font = '500 11px system-ui, -apple-system, sans-serif';
     ctx.fillText(line2, boxX + padX, boxY + 29);
+
+    // Line 3 (Problem / Offline reason when applicable)
+    if (reasonLine) {
+      ctx.fillStyle = '#fbbf24';
+      ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+      ctx.fillText(reasonLine, boxX + padX, boxY + 45);
+    }
     ctx.restore();
 
     ctx.restore();
@@ -1227,11 +1275,14 @@
         isIp && loc.errorMessage
           ? `<div class="partner-sub" style="margin-top:3px;">🌐 ${escapeHtml(loc.errorMessage)} (GPS Off)</div>`
           : '';
-      const speedChip =
-        loc.speed != null && loc.speed > 0.3 ? ` · ${(loc.speed * 3.6).toFixed(1)} km/h` : '';
+      const speedChip = ` · 🚀 ${formatSpeedKmh(loc.speed)}`;
+      const reasonText = getLocationReasonText(loc);
+      const reasonBanner = reasonText
+        ? `<div class="partner-sub" style="margin-top:3px;color:#fbbf24;">${escapeHtml(reasonText)}</div>`
+        : '';
       const motionLine = hasCoords && !isIp
-        ? `<div class="partner-sub" style="margin-top:3px;">${motion.icon} <strong>${escapeHtml(motion.label)}</strong>${escapeHtml(speedChip)} · 👣 ${escapeHtml(loc.steps || 0)} steps · 📏 ${escapeHtml(formatDistance(loc.distanceMeters))}</div>`
-        : ipNoteLine;
+        ? `<div class="partner-sub" style="margin-top:3px;">${motion.icon} <strong>${escapeHtml(motion.label)}</strong>${escapeHtml(speedChip)} · 👣 ${escapeHtml(loc.steps || 0)} steps · 📏 ${escapeHtml(formatDistance(loc.distanceMeters))}</div>${reasonBanner}`
+        : reasonBanner;
 
       card.innerHTML = `
         <div class="user-card-top">
