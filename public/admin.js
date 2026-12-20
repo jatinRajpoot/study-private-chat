@@ -793,89 +793,7 @@
       return { x: wp.x - topLeftX, y: wp.y - topLeftY };
     };
 
-    // Build chronological trail (oldest -> newest) + current live point
-    const trail = (Array.isArray(selectedLocationHistory) ? [...selectedLocationHistory].reverse() : [])
-      .filter((pt) => typeof pt.latitude === 'number' && typeof pt.longitude === 'number');
-    const lastTrail = trail[trail.length - 1];
-    if (
-      !lastTrail ||
-      Math.abs(lastTrail.latitude - selected.latitude) > 0.000005 ||
-      Math.abs(lastTrail.longitude - selected.longitude) > 0.000005
-    ) {
-      trail.push({ latitude: selected.latitude, longitude: selected.longitude });
-    }
-
-    const screenPts = trail.map((pt) => project(pt.latitude, pt.longitude));
-
-    // 2. Draw movement polyline + footsteps markers
-    if (screenPts.length >= 2) {
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-
-      // Outer glow
-      ctx.strokeStyle = 'rgba(16, 185, 129, 0.35)';
-      ctx.lineWidth = 8;
-      ctx.beginPath();
-      ctx.moveTo(screenPts[0].x, screenPts[0].y);
-      for (let i = 1; i < screenPts.length; i++) {
-        ctx.lineTo(screenPts[i].x, screenPts[i].y);
-      }
-      ctx.stroke();
-
-      // Core dashed movement path
-      ctx.strokeStyle = '#059669';
-      ctx.lineWidth = 3.5;
-      ctx.setLineDash([7, 6]);
-      ctx.beginPath();
-      ctx.moveTo(screenPts[0].x, screenPts[0].y);
-      for (let i = 1; i < screenPts.length; i++) {
-        ctx.lineTo(screenPts[i].x, screenPts[i].y);
-      }
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.restore();
-
-      // Draw alternating footsteps along the path every ~24px
-      let carry = 0;
-      let stepToggle = false;
-      for (let i = 1; i < screenPts.length; i++) {
-        const p0 = screenPts[i - 1];
-        const p1 = screenPts[i];
-        const dx = p1.x - p0.x;
-        const dy = p1.y - p0.y;
-        const segLen = Math.hypot(dx, dy);
-        if (segLen < 1) continue;
-        const angle = Math.atan2(dy, dx);
-        let d = 24 - carry;
-        while (d <= segLen) {
-          const t = d / segLen;
-          const fx = p0.x + dx * t;
-          const fy = p0.y + dy * t;
-          drawFootprintMarker(ctx, fx, fy, angle, stepToggle);
-          stepToggle = !stepToggle;
-          d += 24;
-        }
-        carry = (carry + segLen) % 24;
-      }
-
-      // Start marker
-      const startPt = screenPts[0];
-      ctx.fillStyle = '#0f172a';
-      ctx.strokeStyle = '#10b981';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(startPt.x, startPt.y, 7, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#ffffff';
-      ctx.font = 'bold 9px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('S', startPt.x, startPt.y + 0.5);
-    }
-
-    // 3. GPS accuracy radius circle
+    // 2. GPS accuracy radius circle (live location only — no green trail/footprints)
     const curPt = project(selected.latitude, selected.longitude);
     if (selected.accuracy != null && selected.accuracy > 0) {
       const metersPerPx =
@@ -1157,7 +1075,7 @@
 
       const mapBtn = document.createElement('button');
       mapBtn.className = `btn btn-sm ${isSelected ? 'btn-primary' : 'btn-outline'}`;
-      mapBtn.textContent = hasCoords ? '🗺️ View Trail' : 'Inspect';
+      mapBtn.textContent = hasCoords ? '🗺️ View Map' : 'Inspect';
       mapBtn.addEventListener('click', () => {
         selectedLocationUserId = loc.userId;
         mapAutoFollow = true;
