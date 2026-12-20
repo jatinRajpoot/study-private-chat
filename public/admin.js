@@ -678,15 +678,25 @@
     let entry = osmTileCache.get(key);
     if (!entry) {
       const img = new Image();
-      entry = { img, loaded: false, failed: false };
+      img.crossOrigin = 'anonymous';
+      const subdomains = ['a', 'b', 'c', 'd'];
+      const sub = subdomains[Math.abs(wrappedX + y) % subdomains.length];
+      const primaryUrl = `https://${sub}.basemaps.cartocdn.com/rastertiles/voyager/${z}/${wrappedX}/${y}.png`;
+      const fallbackUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${z}/${y}/${wrappedX}`;
+      entry = { img, loaded: false, failed: false, triedFallback: false };
       img.onload = () => {
         entry.loaded = true;
         drawTrailMap();
       };
       img.onerror = () => {
+        if (!entry.triedFallback) {
+          entry.triedFallback = true;
+          img.src = fallbackUrl;
+          return;
+        }
         entry.failed = true;
       };
-      img.src = `https://tile.openstreetmap.org/${z}/${wrappedX}/${y}.png`;
+      img.src = primaryUrl;
       osmTileCache.set(key, entry);
       if (osmTileCache.size > 160) {
         const oldestKey = osmTileCache.keys().next().value;
