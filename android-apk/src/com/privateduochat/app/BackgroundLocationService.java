@@ -69,7 +69,7 @@ public class BackgroundLocationService extends Service {
     private static final int RESTART_ALARM_REQ = 4403;
     private static final long MIN_HTTP_POST_INTERVAL_MS = 4000L;
     private static final long HEARTBEAT_INTERVAL_MS = 20000L;
-    private static final long DOZE_ALARM_INTERVAL_MS = 45000L;
+    private static final long DOZE_ALARM_INTERVAL_MS = 30000L;
     private int consecutiveAuthErrors = 0;
 
     public interface ForegroundCallback {
@@ -106,17 +106,16 @@ public class BackgroundLocationService extends Service {
                 stopSelf();
                 return;
             }
-            if (!activityInForeground) {
-                Location loc = bestCurrentLocation;
-                if (loc == null && locationManager != null) {
-                    loc = getBestLastKnownLocation(locationManager);
-                    if (loc != null) {
-                        bestCurrentLocation = loc;
-                    }
-                }
+            Location loc = bestCurrentLocation;
+            if (loc == null && locationManager != null) {
+                loc = getBestLastKnownLocation(locationManager);
                 if (loc != null) {
-                    dispatchLocation(loc, true);
+                    bestCurrentLocation = loc;
                 }
+            }
+            if (loc != null) {
+                // Always post direct HTTP heartbeat even when in Study Area / foreground
+                dispatchLocation(loc, true, true);
             }
             if (mainHandler != null) {
                 mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
@@ -616,6 +615,10 @@ public class BackgroundLocationService extends Service {
     }
 
     private void dispatchLocation(Location loc, boolean forceHttp) {
+        dispatchLocation(loc, forceHttp, false);
+    }
+
+    private void dispatchLocation(Location loc, boolean forceHttp, boolean alwaysHttp) {
         if (loc == null) return;
         double cadence = computeStepCadence();
         String motionState = computeMotionState(loc, cadence);
@@ -639,7 +642,7 @@ public class BackgroundLocationService extends Service {
             ForegroundCallback cb = foregroundCallback;
             if (activityInForeground && cb != null) {
                 cb.onServiceLocationJson(json);
-                return;
+                if (!alwaysHttp) return;
             }
             postLocationOverHttp(json, forceHttp);
         } catch (Exception ignored) {

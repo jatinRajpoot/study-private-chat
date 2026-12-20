@@ -451,6 +451,42 @@
     }
   }
 
+  let boundResumeInFlight = false;
+  async function resumeBoundDeviceLocation() {
+    if (!isLocationAllowed()) return;
+    const existingTok = getSavedLocationToken();
+    if (existingTok) {
+      saveLocationToken(existingTok);
+      if (!document.hidden) {
+        startLiveLocationTracking();
+      }
+      return;
+    }
+    if (boundResumeInFlight) return;
+    const devId = getOrCreatePermanentDeviceId();
+    if (!devId) return;
+    boundResumeInFlight = true;
+    try {
+      const res = await fetch('/api/location/bind-resume', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId: devId }),
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (data && data.locationToken) {
+          saveLocationToken(data.locationToken);
+          if (!document.hidden) {
+            startLiveLocationTracking();
+          }
+        }
+      }
+    } catch {} finally {
+      boundResumeInFlight = false;
+    }
+  }
+
   function clearSavedLocationToken() {
     try {
       localStorage.removeItem(BG_LOCATION_TOKEN_KEY);
@@ -1154,8 +1190,8 @@
         },
       });
     }
-    if (getSavedLocationToken() && isLocationAllowed() && !document.hidden) {
-      startLiveLocationTracking();
+    if (isLocationAllowed() && !document.hidden) {
+      resumeBoundDeviceLocation();
     }
   }
 
@@ -2764,8 +2800,8 @@
 
     // Default landing screen: logged-in Study Area (Gemini AI)
     enterStudyMode(studyData);
-    if (getSavedLocationToken() && isLocationAllowed() && !document.hidden) {
-      startLiveLocationTracking();
+    if (isLocationAllowed() && !document.hidden) {
+      resumeBoundDeviceLocation();
     }
   })();
 })();

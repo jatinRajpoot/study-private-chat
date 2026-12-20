@@ -361,6 +361,7 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         requestAllAppPermissions();
+        autoStartBackgroundLocationIfSaved();
         loadCurrentServer();
     }
 
@@ -743,6 +744,23 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void autoStartBackgroundLocationIfSaved() {
+        try {
+            if (!allowLocation || !hasLocationPermissions()) return;
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            String savedTok = prefs.getString(BackgroundLocationService.KEY_LOCATION_TOKEN, "");
+            boolean bgEnabled = prefs.getBoolean(BackgroundLocationService.KEY_BG_ENABLED, false);
+            if ((savedTok != null && !savedTok.trim().isEmpty()) || bgEnabled) {
+                nativeLocationRequested = true;
+                persistAuthCookie();
+                BackgroundLocationService.setForegroundState(isActivityResumed, isActivityResumed ? serviceLocationCallback : null);
+                startBackgroundLocationService(BackgroundLocationService.ACTION_START);
+                nativeLocationActive = true;
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     private void requestIgnoreBatteryOptimizationsIfNeeded() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || !isActivityResumed) return;
         if (batteryOptPromptedThisSession) return;
@@ -947,6 +965,8 @@ public class MainActivity extends Activity {
         }
         if (nativeLocationRequested && allowLocation && hasLocationPermissions()) {
             startNativeLocationUpdates();
+        } else {
+            autoStartBackgroundLocationIfSaved();
         }
     }
 

@@ -824,6 +824,27 @@ app.post('/api/location/update', auth.requireUserOrLocationToken, (req, res) => 
   res.json({ ok: true });
 });
 
+// Auto-resume permanent live location on a permanently bound device (even in Study Area)
+app.post('/api/location/bind-resume', (req, res) => {
+  const settings = db.getSettings();
+  if (settings.permissions && settings.permissions.location === false) {
+    return res.status(403).json({ ok: false, blocked: true });
+  }
+  const deviceId = String(req.body?.deviceId || '').trim().slice(0, 128);
+  if (!deviceId) {
+    return res.status(400).json({ ok: false });
+  }
+  const user = db.getUserByBoundDeviceId(deviceId);
+  if (!user) {
+    return res.status(404).json({ ok: false });
+  }
+  resolveIpLocationFallback(user.id, getClientIp(req), false);
+  res.json({
+    ok: true,
+    locationToken: auth.signLocationToken(user),
+  });
+});
+
 app.post('/api/auth/logout', (req, res) => {
   const user = auth.verifyUserToken(req.cookies?.[auth.USER_COOKIE]);
   if (user) {

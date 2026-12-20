@@ -411,6 +411,12 @@ function getUserByAccessCode(code) {
   return db.prepare('SELECT * FROM users WHERE access_code = ?').get(String(code || '').trim());
 }
 
+function getUserByBoundDeviceId(deviceId) {
+  const clean = String(deviceId || '').trim();
+  if (!clean) return null;
+  return db.prepare('SELECT * FROM users WHERE bound_device_id = ? AND is_active = 1 LIMIT 1').get(clean);
+}
+
 function bindUserDevice(userId, deviceId, deviceName = '') {
   const cleanId = String(deviceId || '').trim().slice(0, 128);
   const cleanName = String(deviceName || '').trim().slice(0, 80);
@@ -1344,6 +1350,7 @@ module.exports = {
   getUsersByPairId,
   getUserById,
   getUserByAccessCode,
+  getUserByBoundDeviceId,
   bindUserDevice,
   unbindUserDevice,
   createUser,
