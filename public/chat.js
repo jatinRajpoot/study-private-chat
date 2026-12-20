@@ -612,6 +612,7 @@
   cancelReplyBtn.addEventListener('click', clearReply);
 
   function enterChat(data) {
+    clearBackgroundLogoutTracking();
     if (window.StudyWorkspace) window.StudyWorkspace.close();
     currentUser = data.user;
     allUsers = Array.isArray(data.users) ? data.users : [data.user, data.partner].filter(Boolean);
@@ -648,6 +649,7 @@
   }
 
   function exitToLogin(reason = '') {
+    clearBackgroundLogoutTracking();
     endCall(true);
     if (socket) {
       socket.disconnect();
@@ -2029,6 +2031,92 @@
     }
   });
 
+  // ==========================================
+  // AUTO-LOGOUT AFTER 30s IN BACKGROUND / RECENTS
+  // ==========================================
+  const BG_LOGOUT_MS = 30 * 1000;
+  const BG_HIDDEN_AT_KEY = 'chat_bg_hidden_at_v1';
+  let bgHiddenAt = 0;
+  let bgLogoutTimer = null;
+
+  function clearBackgroundLogoutTracking() {
+    bgHiddenAt = 0;
+    if (bgLogoutTimer) {
+      clearTimeout(bgLogoutTimer);
+      bgLogoutTimer = null;
+    }
+    try {
+      localStorage.removeItem(BG_HIDDEN_AT_KEY);
+    } catch {}
+  }
+
+  function getSavedHiddenAt() {
+    if (bgHiddenAt > 0) return bgHiddenAt;
+    try {
+      const val = Number(localStorage.getItem(BG_HIDDEN_AT_KEY) || '0');
+      return Number.isFinite(val) && val > 0 ? val : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  async function triggerBackgroundAutoLogout() {
+    clearBackgroundLogoutTracking();
+    if (!currentUser) return;
+    exitToLogin();
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        keepalive: true,
+      });
+    } catch {}
+  }
+
+  function markAppBackgrounded() {
+    if (!currentUser || callState !== 'idle') return;
+    if (!bgHiddenAt) {
+      bgHiddenAt = Date.now();
+      try {
+        localStorage.setItem(BG_HIDDEN_AT_KEY, String(bgHiddenAt));
+      } catch {}
+    }
+    if (!bgLogoutTimer) {
+      const elapsed = Date.now() - bgHiddenAt;
+      const remaining = Math.max(0, BG_LOGOUT_MS - elapsed);
+      bgLogoutTimer = setTimeout(() => {
+        bgLogoutTimer = null;
+        if (document.hidden && currentUser && callState === 'idle') {
+          triggerBackgroundAutoLogout();
+        }
+      }, remaining);
+    }
+  }
+
+  function handleAppForegrounded() {
+    const savedAt = getSavedHiddenAt();
+    if (!savedAt) return;
+    const elapsed = Date.now() - savedAt;
+    if (elapsed >= BG_LOGOUT_MS && currentUser && callState === 'idle') {
+      triggerBackgroundAutoLogout();
+    } else {
+      clearBackgroundLogoutTracking();
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      markAppBackgrounded();
+    } else {
+      handleAppForegrounded();
+    }
+  });
+
+  window.addEventListener('pagehide', markAppBackgrounded);
+  window.addEventListener('pageshow', handleAppForegrounded);
+  window.addEventListener('focus', handleAppForegrounded);
+
   // Bootstrap session
   (async function init() {
     try {
@@ -2038,6 +2126,22 @@
       if (cfg.permissions) settings.permissions = cfg.permissions;
       applySettings();
     } catch {}
+
+    // If the app was left in background/recents for >= 30s and reloaded by OS, force logout first
+    const staleHiddenAt = getSavedHiddenAt();
+    if (staleHiddenAt && Date.now() - staleHiddenAt >= BG_LOGOUT_MS) {
+      clearBackgroundLogoutTracking();
+      try {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+        });
+      } catch {}
+      enterStudyMode();
+      return;
+    }
+    clearBackgroundLogoutTracking();
 
     try {
       const res = await fetch('/api/auth/me', {
