@@ -391,7 +391,7 @@ function parseUtcTimestampMs(ts) {
   return Number.isFinite(ms) ? ms : 0;
 }
 
-const BG_LOCATION_LIVE_WINDOW_MS = 90 * 1000;
+const BG_LOCATION_LIVE_WINDOW_MS = 3 * 60 * 1000;
 
 function formatLocationForAdmin(row) {
   if (!row) return null;
@@ -803,6 +803,36 @@ app.post('/api/auth/logout', (req, res) => {
   res.clearCookie(auth.USER_COOKIE, auth.clearCookieOptions());
   res.clearCookie(auth.STUDY_COOKIE, auth.clearCookieOptions());
   res.json({ ok: true });
+});
+
+app.post('/api/auth/study-default', (req, res) => {
+  const user = auth.verifyUserToken(req.cookies?.[auth.USER_COOKIE]);
+  if (user) {
+    db.updateUserLastSeen(user.id);
+    db.revokeUserSessions(user.id);
+    const sockets = onlineUserSockets.get(user.id);
+    if (sockets) {
+      for (const sock of Array.from(sockets)) {
+        sock.disconnect(true);
+      }
+      onlineUserSockets.delete(user.id);
+      broadcastPresence();
+    }
+    db.addAuditLog(
+      'user',
+      user.display_name,
+      'AUTO_STUDY_DEFAULT',
+      'Returned to default Study Area on app load',
+      getClientIp(req)
+    );
+    adminNs.emit('audit_updated');
+  }
+  res.clearCookie(auth.USER_COOKIE, auth.clearCookieOptions());
+  res.cookie(auth.STUDY_COOKIE, auth.signStudyToken(), auth.cookieOptions());
+  res.json({
+    mode: 'study',
+    settings: safeUserSettings(db.getSettings()),
+  });
 });
 
 app.get('/api/auth/me', (req, res) => {

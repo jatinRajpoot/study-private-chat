@@ -23,6 +23,8 @@ import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.webkit.CookieManager;
@@ -68,6 +70,7 @@ public class MainActivity extends Activity {
     private boolean allowPhoneCalls = true;
     private boolean allowNotifications = true;
     private boolean bgLocationPromptedThisSession = false;
+    private boolean batteryOptPromptedThisSession = false;
     private boolean isActivityResumed = false;
 
     private WebView webView;
@@ -740,6 +743,21 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void requestIgnoreBatteryOptimizationsIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || !isActivityResumed) return;
+        if (batteryOptPromptedThisSession) return;
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                batteryOptPromptedThisSession = true;
+                Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                intent.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     private void requestBackgroundLocationIfNeeded() {
         if (Build.VERSION.SDK_INT < 29 || !allowLocation || !hasLocationPermissions()) return;
         if (bgLocationPromptedThisSession) return;
@@ -788,6 +806,7 @@ public class MainActivity extends Activity {
         nativeLocationActive = true;
         if (isActivityResumed) {
             requestBackgroundLocationIfNeeded();
+            requestIgnoreBatteryOptimizationsIfNeeded();
         }
     }
 

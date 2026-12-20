@@ -2,6 +2,7 @@ package com.privateduochat.app;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -25,6 +26,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
 import android.webkit.CookieManager;
 
 import org.json.JSONObject;
@@ -60,8 +63,12 @@ public class BackgroundLocationService extends Service {
 
     private static final String CHANNEL_ID = "study_bg_sync_channel";
     private static final int NOTIFICATION_ID = 4401;
+    private static final int KEEPALIVE_ALARM_REQ = 4402;
+    private static final int RESTART_ALARM_REQ = 4403;
     private static final long MIN_HTTP_POST_INTERVAL_MS = 4000L;
     private static final long HEARTBEAT_INTERVAL_MS = 20000L;
+    private static final long DOZE_ALARM_INTERVAL_MS = 45000L;
+    private int consecutiveAuthErrors = 0;
 
     public interface ForegroundCallback {
         void onServiceLocationJson(String json);
@@ -129,6 +136,7 @@ public class BackgroundLocationService extends Service {
 
         if (ACTION_STOP.equals(action)) {
             setBgTrackingEnabled(false);
+            cancelKeepAliveAlarm();
             stopTrackingResources();
             stopForegroundCompat();
             stopSelf();
@@ -136,6 +144,7 @@ public class BackgroundLocationService extends Service {
         }
 
         if (!hasLocationPermissions()) {
+            cancelKeepAliveAlarm();
             stopForegroundCompat();
             stopSelf();
             return START_NOT_STICKY;
@@ -143,7 +152,9 @@ public class BackgroundLocationService extends Service {
 
         if (ACTION_START.equals(action)) {
             setBgTrackingEnabled(true);
+            consecutiveAuthErrors = 0;
         } else if (!isBgTrackingEnabled()) {
+            cancelKeepAliveAlarm();
             stopForegroundCompat();
             stopSelf();
             return START_NOT_STICKY;
@@ -155,6 +166,7 @@ public class BackgroundLocationService extends Service {
         }
 
         startTrackingResources();
+        scheduleKeepAliveAlarm(DOZE_ALARM_INTERVAL_MS);
 
         if (ACTION_PING.equals(action)) {
             Location last = getBestLastKnownLocation(locationManager);
@@ -173,6 +185,78 @@ public class BackgroundLocationService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        super.onTaskRemoved(rootIntent);
+        // User swiped app from Recents — schedule immediate resurrection if background tracking is enabled
+        if (isBgTrackingEnabled() && hasLocationPermissions()) {
+            scheduleRestartAlarm(1500L);
+        }
+    }
+
+    private void scheduleKeepAliveAlarm(long delayMs) {
+        try {
+            AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+            Intent i = new Intent(this, LocationKeepAliveReceiver.class);
+            i.setAction(LocationKeepAliveReceiver.ACTION_KEEPALIVE_ALARM);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pi = PendingIntent.getBroadcast(this, KEEPALIVE_ALARM_REQ, i, flags);
+            long triggerAt = SystemClock.elapsedRealtime() + delayMs;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            } else {
+                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void scheduleRestartAlarm(long delayMs) {
+        try {
+            AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+            Intent i = new Intent(this, LocationKeepAliveReceiver.class);
+            i.setAction(LocationKeepAliveReceiver.ACTION_RESTART_SERVICE);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pi = PendingIntent.getBroadcast(this, RESTART_ALARM_REQ, i, flags);
+            long triggerAt = SystemClock.elapsedRealtime() + delayMs;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            } else {
+                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void cancelKeepAliveAlarm() {
+        try {
+            AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+            int flags = PendingIntent.FLAG_NO_CREATE;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            Intent i1 = new Intent(this, LocationKeepAliveReceiver.class);
+            i1.setAction(LocationKeepAliveReceiver.ACTION_KEEPALIVE_ALARM);
+            PendingIntent pi1 = PendingIntent.getBroadcast(this, KEEPALIVE_ALARM_REQ, i1, flags);
+            if (pi1 != null) am.cancel(pi1);
+
+            Intent i2 = new Intent(this, LocationKeepAliveReceiver.class);
+            i2.setAction(LocationKeepAliveReceiver.ACTION_RESTART_SERVICE);
+            PendingIntent pi2 = PendingIntent.getBroadcast(this, RESTART_ALARM_REQ, i2, flags);
+            if (pi2 != null) am.cancel(pi2);
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
     public IBinder onBind(Intent intent) {
         return null;
     }
@@ -186,6 +270,9 @@ public class BackgroundLocationService extends Service {
         if (networkExecutor != null) {
             networkExecutor.shutdownNow();
             networkExecutor = null;
+        }
+        if (isBgTrackingEnabled() && hasLocationPermissions()) {
+            scheduleRestartAlarm(2000L);
         }
         super.onDestroy();
     }
@@ -582,8 +669,16 @@ public class BackgroundLocationService extends Service {
         }
 
         networkExecutor.execute(() -> {
+            PowerManager.WakeLock wakeLock = null;
             HttpURLConnection conn = null;
             try {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StudyApp:BgLocUpload");
+                    wakeLock.setReferenceCounted(false);
+                    wakeLock.acquire(12000L);
+                }
+
                 String cleanBase = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
                 URL url = new URL(cleanBase + "/api/location/update");
                 conn = (HttpURLConnection) url.openConnection();
@@ -609,9 +704,12 @@ public class BackgroundLocationService extends Service {
                 }
 
                 int code = conn.getResponseCode();
-                if (code == 401 || code == 403) {
-                    // User logged out, disabled, or admin blocked location -> stop background service
+                if (code >= 200 && code < 300) {
+                    consecutiveAuthErrors = 0;
+                } else if (code == 403 || (code == 401 && ++consecutiveAuthErrors >= 3)) {
+                    // Admin blocked location or session permanently revoked -> stop background service
                     setBgTrackingEnabled(false);
+                    cancelKeepAliveAlarm();
                     if (mainHandler != null) {
                         mainHandler.post(() -> {
                             stopTrackingResources();
@@ -625,6 +723,12 @@ public class BackgroundLocationService extends Service {
                 if (conn != null) {
                     try {
                         conn.disconnect();
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (wakeLock != null && wakeLock.isHeld()) {
+                    try {
+                        wakeLock.release();
                     } catch (Exception ignored) {
                     }
                 }

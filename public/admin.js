@@ -946,7 +946,7 @@
     loadLocationHistory(userId);
   }
 
-  const BG_LIVE_WINDOW_MS = 90 * 1000;
+  const BG_LIVE_WINDOW_MS = 3 * 60 * 1000;
 
   function parseUtcMs(iso) {
     if (!iso) return 0;
