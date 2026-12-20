@@ -3,16 +3,16 @@
 // study help, and multimodal image/document analysis via Gemini API.
 
 const AVAILABLE_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-2.0-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite',
 ];
 
 const FALLBACK_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.0-flash',
-  'gemini-2.0-flash-lite',
-  'gemini-1.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite',
+  'gemini-flash-lite-latest',
 ];
 
 const SYSTEM_INSTRUCTION = [
@@ -45,7 +45,7 @@ function resolveGeminiConfig(settings = {}, customApiKey = '', requestedModel = 
   const defaultModel =
     String(settings.geminiModel || '').trim() ||
     String(process.env.GEMINI_MODEL || '').trim() ||
-    'gemini-2.5-flash';
+    'gemini-3.5-flash-lite';
 
   const model = String(requestedModel || '').trim() || defaultModel;
 
@@ -182,6 +182,7 @@ async function askGemini({ message, history = [], attachments = [], model = '', 
       const isModelNotFound =
         err?.status === 404 ||
         msg.includes('not found') ||
+        msg.includes('no longer available') ||
         msg.includes('not supported for generatecontent');
       if (!isModelNotFound) {
         throw err;

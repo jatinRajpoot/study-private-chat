@@ -182,7 +182,7 @@ function initDefaults() {
     study_code_enabled: 'true',
     study_code: defaultStudyCode,
     gemini_api_key: '',
-    gemini_model: 'gemini-2.5-flash',
+    gemini_model: 'gemini-3.5-flash-lite',
   };
 
   const insertSetting = db.prepare(
@@ -268,7 +268,7 @@ function getSettings() {
     studyCodeEnabled: map.study_code_enabled !== 'false',
     studyCode: map.study_code || '0000',
     geminiApiKey: map.gemini_api_key || '',
-    geminiModel: map.gemini_model || 'gemini-2.5-flash',
+    geminiModel: map.gemini_model || 'gemini-3.5-flash-lite',
   };
 }
 

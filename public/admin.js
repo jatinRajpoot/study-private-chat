@@ -502,7 +502,7 @@
     studyCodeInput.value = state.settings.studyCode || '0000';
 
     if (adminGeminiModel) {
-      adminGeminiModel.value = state.settings.geminiModel || 'gemini-2.5-flash';
+      adminGeminiModel.value = state.settings.geminiModel || 'gemini-3.5-flash-lite';
     }
     if (adminGeminiApiKey) {
       adminGeminiApiKey.value = state.settings.geminiApiKey || '';

@@ -38,7 +38,7 @@
   let pendingAttachments = [];
   let isSending = false;
   let serverConfigured = false;
-  let serverDefaultModel = 'gemini-2.5-flash';
+  let serverDefaultModel = 'gemini-3.5-flash-lite';
   let onExitCallback = null;
 
   function escapeHtml(str) {
