@@ -176,11 +176,346 @@
     modeChips.forEach((chip) => {
       chip.classList.toggle('active', chip.dataset.mode === activeMode);
     });
+    const placeholders = {
+      explain: 'Ask a study question, paste a math problem, or paste notes...',
+      solve: 'Type an equation or math problem (e.g. 2x^2 - 5x + 2 = 0)...',
+      quiz: 'Enter a topic or paste notes to generate a practice quiz...',
+      flashcards: 'Enter any topic (e.g. DNA replication) or paste Term: Definition notes...',
+      summarize: 'Paste a paragraph or enter a topic to summarize...',
+    };
+    input.placeholder = placeholders[activeMode] || placeholders.explain;
   }
 
   function autoResizeInput() {
     input.style.height = 'auto';
     input.style.height = `${Math.min(140, input.scrollHeight)}px`;
+  }
+
+  function parseFlashcardsFromText(md) {
+    const raw = String(md || '').replace(/\r\n/g, '\n');
+    const titleMatch = raw.match(/^#{1,3}\s*(?:Flashcards?\s*[:—–-]\s*)?(.+)$/im);
+    const title = titleMatch ? titleMatch[1].replace(/\*\*/g, '').trim() : 'Flashcards';
+    const cards = [];
+    const lines = raw.split('\n');
+    let currentTag = '';
+    let currentQ = '';
+    let currentA = '';
+
+    const flush = () => {
+      if (currentQ && currentA) {
+        cards.push({
+          question: currentQ.trim(),
+          answer: currentA.trim(),
+          tag: currentTag || 'Concept',
+        });
+      }
+      currentQ = '';
+      currentA = '';
+    };
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const cardHeader = line.match(/^(?:\*\*|#{1,4}\s*)?Card\s+\d+\b[^(\n]*(?:\((?:Tag:\s*)?([^)]+)\))?/i);
+      if (cardHeader && !/^\s*[-*•]?\s*\**\s*[QA]\s*:/i.test(line)) {
+        flush();
+        currentTag = cardHeader[1] ? cardHeader[1].replace(/\*\*/g, '').trim() : '';
+        continue;
+      }
+      const qMatch = line.match(/^(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?(?:Q|Question|Front)(?:\*\*)?\s*[:—–-]\s*(?:\*\*)?\s*(.+)$/i);
+      if (qMatch) {
+        if (currentQ && currentA) flush();
+        currentQ = qMatch[1].replace(/\*\*/g, '').trim();
+        continue;
+      }
+      const aMatch = line.match(/^(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?(?:A|Answer|Back)(?:\*\*)?\s*[:—–-]\s*(?:\*\*)?\s*(.+)$/i);
+      if (aMatch) {
+        currentA = aMatch[1].replace(/\*\*/g, '').trim();
+        continue;
+      }
+      if (currentA && !/^#{1,3}\s+/.test(line)) {
+        currentA += ' ' + line.replace(/\*\*/g, '').trim();
+      } else if (currentQ && !currentA && !/^#{1,3}\s+/.test(line)) {
+        currentQ += ' ' + line.replace(/\*\*/g, '').trim();
+      }
+    }
+    flush();
+    return { title, cards };
+  }
+
+  function buildFlashcardDeck(title, initialCards) {
+    const deck = document.createElement('div');
+    deck.className = 'fc-deck';
+
+    let cards = initialCards.map((c, idx) => ({
+      id: idx,
+      question: c.question,
+      answer: c.answer,
+      tag: c.tag || 'Concept',
+      status: null, // 'known' | 'review' | null
+    }));
+    let currentIndex = 0;
+    let isFlipped = false;
+    let viewMode = 'single'; // 'single' | 'grid'
+
+    const header = document.createElement('div');
+    header.className = 'fc-header';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'fc-title-wrap';
+    const titleEl = document.createElement('h3');
+    titleEl.className = 'fc-title';
+    titleEl.textContent = `🗂️ ${title || 'Flashcards'}`;
+    const statsEl = document.createElement('span');
+    statsEl.className = 'fc-stats';
+    titleWrap.appendChild(titleEl);
+    titleWrap.appendChild(statsEl);
+
+    const headerBtns = document.createElement('div');
+    headerBtns.className = 'fc-header-actions';
+
+    const shuffleBtn = document.createElement('button');
+    shuffleBtn.type = 'button';
+    shuffleBtn.className = 'fc-mini-btn';
+    shuffleBtn.textContent = '🔀 Shuffle';
+
+    const toggleViewBtn = document.createElement('button');
+    toggleViewBtn.type = 'button';
+    toggleViewBtn.className = 'fc-mini-btn';
+    toggleViewBtn.textContent = 'All Cards';
+
+    headerBtns.appendChild(shuffleBtn);
+    headerBtns.appendChild(toggleViewBtn);
+    header.appendChild(titleWrap);
+    header.appendChild(headerBtns);
+    deck.appendChild(header);
+
+    const progressTrack = document.createElement('div');
+    progressTrack.className = 'fc-progress-track';
+    const progressFill = document.createElement('div');
+    progressFill.className = 'fc-progress-fill';
+    progressTrack.appendChild(progressFill);
+    deck.appendChild(progressTrack);
+
+    const body = document.createElement('div');
+    body.className = 'fc-body';
+    deck.appendChild(body);
+
+    function updateStats() {
+      const knownCount = cards.filter((c) => c.status === 'known').length;
+      statsEl.textContent = `${cards.length} cards • ${knownCount}/${cards.length} mastered`;
+      const pct = viewMode === 'single'
+        ? Math.round(((currentIndex + 1) / Math.max(1, cards.length)) * 100)
+        : Math.round((knownCount / Math.max(1, cards.length)) * 100);
+      progressFill.style.width = `${pct}%`;
+    }
+
+    function renderSingleView() {
+      body.innerHTML = '';
+      const card = cards[currentIndex];
+      if (!card) return;
+
+      const stage = document.createElement('div');
+      stage.className = 'fc-stage';
+
+      const cardEl = document.createElement('div');
+      cardEl.className = `fc-card${isFlipped ? ' is-flipped' : ''}${card.status === 'known' ? ' is-known' : card.status === 'review' ? ' is-review' : ''}`;
+      cardEl.setAttribute('role', 'button');
+      cardEl.setAttribute('tabindex', '0');
+      cardEl.setAttribute('aria-label', isFlipped ? 'Flashcard answer. Click to show question.' : 'Flashcard question. Click to reveal answer.');
+
+      const front = document.createElement('div');
+      front.className = 'fc-face fc-front';
+      front.innerHTML = `
+        <div class="fc-face-top">
+          <span class="fc-tag">${escapeHtml(card.tag)}</span>
+          <span class="fc-counter">Card ${currentIndex + 1} / ${cards.length}</span>
+        </div>
+        <div class="fc-side-label">QUESTION</div>
+        <div class="fc-text">${formatInlineMarkdown(card.question)}</div>
+        <div class="fc-tap-hint">Tap card to flip &amp; reveal answer</div>
+      `;
+
+      const back = document.createElement('div');
+      back.className = 'fc-face fc-back';
+      back.innerHTML = `
+        <div class="fc-face-top">
+          <span class="fc-tag fc-tag-answer">${escapeHtml(card.tag)}</span>
+          <span class="fc-counter">Card ${currentIndex + 1} / ${cards.length}</span>
+        </div>
+        <div class="fc-side-label fc-side-answer">ANSWER</div>
+        <div class="fc-text fc-answer-text">${formatInlineMarkdown(card.answer)}</div>
+        <div class="fc-tap-hint">Tap card to flip back</div>
+      `;
+
+      cardEl.appendChild(front);
+      cardEl.appendChild(back);
+
+      const toggleFlip = () => {
+        isFlipped = !isFlipped;
+        cardEl.classList.toggle('is-flipped', isFlipped);
+      };
+
+      cardEl.addEventListener('click', toggleFlip);
+      cardEl.addEventListener('keydown', (e) => {
+        if (e.key === ' ' || e.key === 'Enter') {
+          e.preventDefault();
+          toggleFlip();
+        }
+      });
+
+      stage.appendChild(cardEl);
+      body.appendChild(stage);
+
+      // Self-check mastery row
+      const rateRow = document.createElement('div');
+      rateRow.className = 'fc-rate-row';
+
+      const reviewBtn = document.createElement('button');
+      reviewBtn.type = 'button';
+      reviewBtn.className = `fc-rate-btn fc-rate-review${card.status === 'review' ? ' active' : ''}`;
+      reviewBtn.textContent = '↻ Still Learning';
+      reviewBtn.addEventListener('click', () => {
+        card.status = 'review';
+        updateStats();
+        if (currentIndex < cards.length - 1) {
+          currentIndex += 1;
+          isFlipped = false;
+        }
+        render();
+      });
+
+      const knownBtn = document.createElement('button');
+      knownBtn.type = 'button';
+      knownBtn.className = `fc-rate-btn fc-rate-known${card.status === 'known' ? ' active' : ''}`;
+      knownBtn.textContent = '✓ Got It!';
+      knownBtn.addEventListener('click', () => {
+        card.status = 'known';
+        updateStats();
+        if (currentIndex < cards.length - 1) {
+          currentIndex += 1;
+          isFlipped = false;
+        }
+        render();
+      });
+
+      rateRow.appendChild(reviewBtn);
+      rateRow.appendChild(knownBtn);
+      body.appendChild(rateRow);
+
+      // Navigation controls
+      const nav = document.createElement('div');
+      nav.className = 'fc-nav';
+
+      const prevBtn = document.createElement('button');
+      prevBtn.type = 'button';
+      prevBtn.className = 'fc-nav-btn';
+      prevBtn.textContent = '← Prev';
+      prevBtn.disabled = currentIndex === 0;
+      prevBtn.addEventListener('click', () => {
+        if (currentIndex > 0) {
+          currentIndex -= 1;
+          isFlipped = false;
+          render();
+        }
+      });
+
+      const flipBtn = document.createElement('button');
+      flipBtn.type = 'button';
+      flipBtn.className = 'fc-nav-btn fc-nav-flip';
+      flipBtn.textContent = '🔄 Flip Card';
+      flipBtn.addEventListener('click', toggleFlip);
+
+      const nextBtn = document.createElement('button');
+      nextBtn.type = 'button';
+      nextBtn.className = 'fc-nav-btn';
+      nextBtn.textContent = 'Next →';
+      nextBtn.disabled = currentIndex === cards.length - 1;
+      nextBtn.addEventListener('click', () => {
+        if (currentIndex < cards.length - 1) {
+          currentIndex += 1;
+          isFlipped = false;
+          render();
+        }
+      });
+
+      nav.appendChild(prevBtn);
+      nav.appendChild(flipBtn);
+      nav.appendChild(nextBtn);
+      body.appendChild(nav);
+    }
+
+    function renderGridView() {
+      body.innerHTML = '';
+      const grid = document.createElement('div');
+      grid.className = 'fc-grid';
+
+      cards.forEach((card, idx) => {
+        const mini = document.createElement('div');
+        mini.className = `fc-grid-card${card.status === 'known' ? ' is-known' : ''}`;
+        mini.setAttribute('role', 'button');
+        mini.setAttribute('tabindex', '0');
+
+        let flipped = false;
+        const renderMini = () => {
+          mini.classList.toggle('is-flipped', flipped);
+          mini.innerHTML = `
+            <div class="fc-face-top">
+              <span class="fc-tag${flipped ? ' fc-tag-answer' : ''}">${escapeHtml(card.tag)}</span>
+              <span class="fc-counter">#${idx + 1}</span>
+            </div>
+            <div class="fc-side-label${flipped ? ' fc-side-answer' : ''}">${flipped ? 'ANSWER' : 'QUESTION'}</div>
+            <div class="fc-grid-text">${formatInlineMarkdown(flipped ? card.answer : card.question)}</div>
+            <div class="fc-tap-hint">${flipped ? 'Tap for question' : 'Tap for answer'}</div>
+          `;
+        };
+        renderMini();
+
+        const toggle = () => {
+          flipped = !flipped;
+          renderMini();
+        };
+        mini.addEventListener('click', toggle);
+        mini.addEventListener('keydown', (e) => {
+          if (e.key === ' ' || e.key === 'Enter') {
+            e.preventDefault();
+            toggle();
+          }
+        });
+        grid.appendChild(mini);
+      });
+
+      body.appendChild(grid);
+    }
+
+    function render() {
+      updateStats();
+      toggleViewBtn.textContent = viewMode === 'single' ? 'All Cards' : 'Deck View';
+      if (viewMode === 'single') {
+        renderSingleView();
+      } else {
+        renderGridView();
+      }
+    }
+
+    shuffleBtn.addEventListener('click', () => {
+      for (let i = cards.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [cards[i], cards[j]] = [cards[j], cards[i]];
+      }
+      currentIndex = 0;
+      isFlipped = false;
+      render();
+    });
+
+    toggleViewBtn.addEventListener('click', () => {
+      viewMode = viewMode === 'single' ? 'grid' : 'single';
+      isFlipped = false;
+      render();
+    });
+
+    render();
+    return deck;
   }
 
   function buildMessageRow(msg) {
@@ -192,7 +527,22 @@
     if (msg.role === 'user') {
       bubble.textContent = msg.content;
     } else {
-      bubble.innerHTML = renderMarkdown(msg.content);
+      let cards = Array.isArray(msg.flashcards) && msg.flashcards.length > 0 ? msg.flashcards : null;
+      let fcTitle = msg.flashcardTitle || '';
+      if (!cards && /Card\s+1\b/i.test(msg.content || '') && /\bQ\s*:/i.test(msg.content || '')) {
+        const parsed = parseFlashcardsFromText(msg.content);
+        if (parsed.cards.length > 0) {
+          cards = parsed.cards;
+          fcTitle = parsed.title;
+        }
+      }
+      if (cards) {
+        row.classList.add('has-flashcards');
+        bubble.classList.add('fc-bubble');
+        bubble.appendChild(buildFlashcardDeck(fcTitle, cards));
+      } else {
+        bubble.innerHTML = renderMarkdown(msg.content);
+      }
     }
     row.appendChild(bubble);
 
@@ -297,6 +647,9 @@
           role: 'assistant',
           content: data.reply || 'No response received.',
           provider: data.provider || 'Study AI',
+          ...(Array.isArray(data.flashcards) && data.flashcards.length > 0
+            ? { flashcards: data.flashcards, flashcardTitle: data.flashcardTitle || '' }
+            : {}),
         };
         updateProviderPill(aiMsg.provider);
         history.push(aiMsg);

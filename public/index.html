@@ -3,18 +3,31 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#0b0f19" />
+  <meta name="theme-color" content="#0284c7" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <link rel="manifest" href="/manifest.json" />
   <link id="appFavicon" rel="icon" type="image/svg+xml" href="/icon.svg" />
   <title>Study AI Agent</title>
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <!-- 4-DIGIT CODE LOGIN VIEW -->
   <div id="loginView" class="auth-wrapper hidden">
     <div class="auth-card" style="text-align: center;">
+      <div class="auth-top-bar auth-top-bar-center">
+        <div class="theme-switcher" role="group" aria-label="Color theme">
+          <button type="button" class="theme-pill active" data-theme-option="sky-blue" aria-pressed="true" title="Sky Blue Theme">
+            <span class="theme-dot theme-dot-blue"></span>
+            <span class="theme-pill-label">Sky Blue</span>
+          </button>
+          <button type="button" class="theme-pill" data-theme-option="sky-green" aria-pressed="false" title="Sky Green Theme">
+            <span class="theme-dot theme-dot-green"></span>
+            <span class="theme-pill-label">Sky Green</span>
+          </button>
+        </div>
+      </div>
       <div class="brand-badge">4-Digit Access Portal</div>
       <h1 id="loginTitle">Private Duo Chat</h1>
       <p class="subtitle">Enter your 4-digit access code to open your workspace.</p>
@@ -48,6 +61,16 @@
       </div>
 
       <div class="header-actions study-ai-header-actions">
+        <div class="theme-switcher" role="group" aria-label="Color theme">
+          <button type="button" class="theme-pill active" data-theme-option="sky-blue" aria-pressed="true" title="Sky Blue Theme">
+            <span class="theme-dot theme-dot-blue"></span>
+            <span class="theme-pill-label">Sky Blue</span>
+          </button>
+          <button type="button" class="theme-pill" data-theme-option="sky-green" aria-pressed="false" title="Sky Green Theme">
+            <span class="theme-dot theme-dot-green"></span>
+            <span class="theme-pill-label">Sky Green</span>
+          </button>
+        </div>
         <span id="studyAiProviderPill" class="pill pill-green">Built-in Tutor</span>
         <select id="studySubjectSelect" class="study-ai-select" aria-label="Study Subject">
           <option value="All Subjects">All Subjects</option>
@@ -150,6 +173,16 @@
       </div>
 
       <div class="header-actions">
+        <div class="theme-switcher theme-switcher-compact" role="group" aria-label="Color theme">
+          <button type="button" class="theme-pill active" data-theme-option="sky-blue" aria-pressed="true" title="Sky Blue Theme">
+            <span class="theme-dot theme-dot-blue"></span>
+            <span class="theme-pill-label">Sky Blue</span>
+          </button>
+          <button type="button" class="theme-pill" data-theme-option="sky-green" aria-pressed="false" title="Sky Green Theme">
+            <span class="theme-dot theme-dot-green"></span>
+            <span class="theme-pill-label">Sky Green</span>
+          </button>
+        </div>
         <button id="audioCallBtn" type="button" class="btn btn-outline btn-icon" title="Voice Call" aria-label="Voice Call">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"></path>

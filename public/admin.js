@@ -25,14 +25,10 @@
   const pairReadySummary = document.getElementById('pairReadySummary');
   const copyBothCodesBtn = document.getElementById('copyBothCodesBtn');
 
-  const createUserForm = document.getElementById('createUserForm');
   const createUserAlert = document.getElementById('createUserAlert');
-  const createUserBtn = document.getElementById('createUserBtn');
-  const newDisplayName = document.getElementById('newDisplayName');
-  const newAccessCode = document.getElementById('newAccessCode');
-  const genCreateCodeBtn = document.getElementById('genCreateCodeBtn');
 
   const adminMessagesList = document.getElementById('adminMessagesList');
+  const chatPairFilter = document.getElementById('chatPairFilter');
   const chatSearch = document.getElementById('chatSearch');
   const quickLockBtn = document.getElementById('quickLockBtn');
   const clearChatBtn = document.getElementById('clearChatBtn');
@@ -105,15 +101,11 @@
     pairCode2.value = c2;
   });
 
-  genCreateCodeBtn.addEventListener('click', () => {
-    newAccessCode.value = random4DigitCode();
-  });
-
   genEditCodeBtn.addEventListener('click', () => {
     editAccessCode.value = random4DigitCode();
   });
 
-  [pairCode1, pairCode2, newAccessCode, editAccessCode, studyCodeInput].forEach((input) => {
+  [pairCode1, pairCode2, editAccessCode, studyCodeInput].forEach((input) => {
     input.addEventListener('input', () => {
       input.value = input.value.replace(/\D/g, '').slice(0, 4);
     });
@@ -134,14 +126,29 @@
     }
   });
 
+  function groupUsersByPair(users) {
+    const map = new Map();
+    for (const u of users) {
+      const pid = u.pairId != null ? u.pairId : 0;
+      if (!map.has(pid)) map.set(pid, []);
+      map.get(pid).push(u);
+    }
+    return Array.from(map.entries()).sort((a, b) => a[0] - b[0]);
+  }
+
   copyBothCodesBtn.addEventListener('click', async () => {
-    if (state.users.length < 2) return;
-    const text = state.users
-      .map((u) => `${u.displayName}: ${u.accessCode}`)
-      .join('\n');
+    if (state.users.length === 0) return;
+    const pairs = groupUsersByPair(state.users);
+    const text = pairs
+      .map(([pid, members]) => {
+        const header = pid > 0 ? `Pair #${pid}` : 'Unpaired';
+        const lines = members.map((u) => `  ${u.displayName}: ${u.accessCode}`).join('\n');
+        return `${header}\n${lines}`;
+      })
+      .join('\n\n');
     try {
       await navigator.clipboard.writeText(text);
-      showNotice('Copied both 4-digit codes to clipboard.');
+      showNotice('Copied all pair codes to clipboard.');
     } catch {
       showNotice(text);
     }
@@ -185,118 +192,185 @@
     });
   });
 
+  function syncChatPairFilterOptions() {
+    if (!chatPairFilter) return;
+    const prev = chatPairFilter.value || 'all';
+    const pairs = groupUsersByPair(state.users);
+    chatPairFilter.innerHTML = '<option value="all">All Pairs</option>';
+    for (const [pid, members] of pairs) {
+      if (pid <= 0) continue;
+      const opt = document.createElement('option');
+      opt.value = String(pid);
+      opt.textContent = `Pair #${pid} (${members.map((m) => m.displayName).join(' & ')})`;
+      chatPairFilter.appendChild(opt);
+    }
+    if ([...chatPairFilter.options].some((o) => o.value === prev)) {
+      chatPairFilter.value = prev;
+    } else {
+      chatPairFilter.value = 'all';
+    }
+  }
+
   function renderUsers() {
     const count = state.users.length;
+    const pairs = groupUsersByPair(state.users);
+    const pairCount = pairs.length;
     userCountBadge.textContent = String(count);
-    slotsPill.textContent = `${count} ${count === 1 ? 'User' : 'Users'}`;
+    slotsPill.textContent = `${pairCount} ${pairCount === 1 ? 'Pair' : 'Pairs'} (${count} Users)`;
     slotsPill.className = 'pill pill-green';
 
-    if (count === 0) {
-      createCardTitle.textContent = 'Create First 2 Users';
-      createPairForm.classList.remove('hidden');
-      createUserForm.classList.add('hidden');
-      pairReadyBox.classList.add('hidden');
+    // Always show the Pair Creation form (users can only be created in pairs)
+    createCardTitle.textContent = 'Create New User Pair';
+    createPairForm.classList.remove('hidden');
+
+    if (count > 0) {
+      pairReadyBox.classList.remove('hidden');
+      pairReadySummary.innerHTML = pairs
+        .map(([pid, members]) => {
+          const rows = members
+            .map(
+              (u) =>
+                `<div class="user-card" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;padding:8px 12px;">
+                  <strong>${escapeHtml(u.displayName)}</strong>
+                  <span class="code-chip">${escapeHtml(u.accessCode || '----')}</span>
+                </div>`
+            )
+            .join('');
+          return `<div style="margin-bottom:10px;">
+            <div class="section-label" style="margin-bottom:6px;">${pid > 0 ? `PAIR #${pid}` : 'USERS'}</div>
+            ${rows}
+          </div>`;
+        })
+        .join('');
     } else {
-      createCardTitle.textContent = 'Add New User';
-      createPairForm.classList.add('hidden');
-      createUserForm.classList.remove('hidden');
-      createUserBtn.disabled = false;
-      if (count >= 2) {
-        pairReadyBox.classList.remove('hidden');
-        pairReadySummary.innerHTML = state.users
-          .map(
-            (u) =>
-              `<div class="user-card" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;padding:10px 14px;">
-                <strong>${escapeHtml(u.displayName)}</strong>
-                <span class="code-chip">${escapeHtml(u.accessCode || '----')}</span>
-              </div>`
-          )
-          .join('');
-      } else {
-        pairReadyBox.classList.add('hidden');
-      }
+      pairReadyBox.classList.add('hidden');
     }
+
+    syncChatPairFilterOptions();
 
     usersList.innerHTML = '';
     if (count === 0) {
-      usersList.innerHTML = '<p class="partner-sub">No codes created yet. Create users with 4-digit codes using the form.</p>';
+      usersList.innerHTML = '<p class="partner-sub">No user pairs created yet. Create a new pair with 4-digit codes using the form.</p>';
       return;
     }
 
-    for (const u of state.users) {
-      const card = document.createElement('div');
-      card.className = 'user-card';
+    for (const [pid, members] of pairs) {
+      const groupEl = document.createElement('div');
+      groupEl.className = 'pair-group';
 
-      const statusBadge = !u.isActive
-        ? '<span class="pill pill-red">Disabled</span>'
-        : u.online
-          ? '<span class="pill pill-green">Online</span>'
-          : '<span class="pill pill-gray">Offline</span>';
+      const header = document.createElement('div');
+      header.className = 'pair-group-header';
 
-      card.innerHTML = `
-        <div class="user-card-top">
-          <div>
-            <strong>${escapeHtml(u.displayName)}</strong>
-            <div style="margin: 8px 0 4px;">
-              <span class="code-chip">${escapeHtml(u.accessCode || '----')}</span>
-            </div>
-            <div class="partner-sub">Last seen: ${escapeHtml(formatDateTime(u.lastSeenAt))}</div>
-          </div>
-          ${statusBadge}
-        </div>
-      `;
+      const titleWrap = document.createElement('div');
+      titleWrap.className = 'pair-group-title';
+      const pairNames = members.map((m) => escapeHtml(m.displayName)).join(' &amp; ');
+      titleWrap.innerHTML = `<span class="pill pill-green">${pid > 0 ? `Pair #${pid}` : 'Pair'}</span> <strong>${pairNames}</strong>`;
 
-      const actions = document.createElement('div');
-      actions.className = 'user-actions';
+      const pairActions = document.createElement('div');
+      pairActions.className = 'pair-group-actions';
 
-      const copyBtn = document.createElement('button');
-      copyBtn.className = 'btn btn-primary btn-sm';
-      copyBtn.textContent = 'Copy Code';
-      copyBtn.addEventListener('click', async () => {
+      const copyPairBtn = document.createElement('button');
+      copyPairBtn.className = 'btn btn-outline btn-sm';
+      copyPairBtn.textContent = 'Copy Pair';
+      copyPairBtn.addEventListener('click', async () => {
+        const text = members.map((m) => `${m.displayName}: ${m.accessCode}`).join('\n');
         try {
-          await navigator.clipboard.writeText(u.accessCode || '');
-          showNotice(`Copied code ${u.accessCode} for "${u.displayName}".`);
+          await navigator.clipboard.writeText(text);
+          showNotice(`Copied Pair #${pid} codes.`);
         } catch {
-          showNotice(`Code for "${u.displayName}": ${u.accessCode}`);
+          showNotice(text);
         }
       });
 
-      const editBtn = document.createElement('button');
-      editBtn.className = 'btn btn-outline btn-sm';
-      editBtn.textContent = 'Edit / Change Code';
-      editBtn.addEventListener('click', () => openEditModal(u));
+      pairActions.appendChild(copyPairBtn);
 
-      const toggleBtn = document.createElement('button');
-      toggleBtn.className = 'btn btn-outline btn-sm';
-      toggleBtn.textContent = u.isActive ? 'Disable' : 'Enable';
-      toggleBtn.addEventListener('click', () => toggleUserActive(u));
+      if (pid > 0) {
+        const delPairBtn = document.createElement('button');
+        delPairBtn.className = 'btn btn-danger btn-sm';
+        delPairBtn.textContent = 'Delete Pair';
+        delPairBtn.addEventListener('click', () => deletePair(pid, members));
+        pairActions.appendChild(delPairBtn);
+      }
 
-      const kickBtn = document.createElement('button');
-      kickBtn.className = 'btn btn-outline btn-sm';
-      kickBtn.textContent = 'Force Logout';
-      kickBtn.addEventListener('click', () => forceLogoutUser(u));
+      header.append(titleWrap, pairActions);
+      groupEl.appendChild(header);
 
-      const delBtn = document.createElement('button');
-      delBtn.className = 'btn btn-danger btn-sm';
-      delBtn.textContent = 'Delete';
-      delBtn.addEventListener('click', () => deleteUser(u));
+      for (const u of members) {
+        const card = document.createElement('div');
+        card.className = 'user-card';
 
-      actions.append(copyBtn, editBtn, toggleBtn, kickBtn, delBtn);
-      card.appendChild(actions);
-      usersList.appendChild(card);
+        const statusBadge = !u.isActive
+          ? '<span class="pill pill-red">Disabled</span>'
+          : u.online
+            ? '<span class="pill pill-green">Online</span>'
+            : '<span class="pill pill-gray">Offline</span>';
+
+        card.innerHTML = `
+          <div class="user-card-top">
+            <div>
+              <strong>${escapeHtml(u.displayName)}</strong>
+              <div style="margin: 8px 0 4px;">
+                <span class="code-chip">${escapeHtml(u.accessCode || '----')}</span>
+              </div>
+              <div class="partner-sub">Last seen: ${escapeHtml(formatDateTime(u.lastSeenAt))}</div>
+            </div>
+            ${statusBadge}
+          </div>
+        `;
+
+        const actions = document.createElement('div');
+        actions.className = 'user-actions';
+
+        const copyBtn = document.createElement('button');
+        copyBtn.className = 'btn btn-primary btn-sm';
+        copyBtn.textContent = 'Copy Code';
+        copyBtn.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(u.accessCode || '');
+            showNotice(`Copied code ${u.accessCode} for "${u.displayName}".`);
+          } catch {
+            showNotice(`Code for "${u.displayName}": ${u.accessCode}`);
+          }
+        });
+
+        const editBtn = document.createElement('button');
+        editBtn.className = 'btn btn-outline btn-sm';
+        editBtn.textContent = 'Edit / Change Code';
+        editBtn.addEventListener('click', () => openEditModal(u));
+
+        const toggleBtn = document.createElement('button');
+        toggleBtn.className = 'btn btn-outline btn-sm';
+        toggleBtn.textContent = u.isActive ? 'Disable' : 'Enable';
+        toggleBtn.addEventListener('click', () => toggleUserActive(u));
+
+        const kickBtn = document.createElement('button');
+        kickBtn.className = 'btn btn-outline btn-sm';
+        kickBtn.textContent = 'Force Logout';
+        kickBtn.addEventListener('click', () => forceLogoutUser(u));
+
+        actions.append(copyBtn, editBtn, toggleBtn, kickBtn);
+        card.appendChild(actions);
+        groupEl.appendChild(card);
+      }
+
+      usersList.appendChild(groupEl);
     }
   }
 
   function renderMessages() {
     const q = chatSearch.value.trim().toLowerCase();
-    const filtered = q
-      ? state.messages.filter(
-          (m) =>
-            (m.content || '').toLowerCase().includes(q) ||
-            (m.sender_name || '').toLowerCase().includes(q) ||
-            (m.sender_user_id || '').toLowerCase().includes(q)
-        )
-      : state.messages;
+    const selectedPair = chatPairFilter ? chatPairFilter.value : 'all';
+    const filtered = state.messages.filter((m) => {
+      if (selectedPair !== 'all' && String(m.pair_id ?? '') !== selectedPair) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        (m.content || '').toLowerCase().includes(q) ||
+        (m.sender_name || '').toLowerCase().includes(q) ||
+        (m.sender_user_id || '').toLowerCase().includes(q)
+      );
+    });
 
     msgCountBadge.textContent = String(state.messages.length);
     adminMessagesList.innerHTML = '';
@@ -325,9 +399,9 @@
           .join(', ');
         badges += ` <span class="pill pill-amber">Deleted for ${escapeHtml(names)}</span>`;
       }
-      const roomTag = m.recipient_id
-        ? `<span class="pill pill-gray" style="font-size:11px;padding:1px 7px;">1-on-1 → ${escapeHtml(m.recipient_name || 'User')}</span>`
-        : '<span class="pill pill-green" style="font-size:11px;padding:1px 7px;">Group</span>';
+      const roomTag = m.pair_id
+        ? `<span class="pill pill-green" style="font-size:11px;padding:1px 7px;">Pair #${escapeHtml(m.pair_id)}</span>`
+        : '<span class="pill pill-gray" style="font-size:11px;padding:1px 7px;">Private</span>';
       head.innerHTML = `<strong>${escapeHtml(m.sender_name)}</strong> ${roomTag} · <span>${escapeHtml(formatDateTime(m.created_at))}</span> · <span>${m.is_read ? 'Seen' : 'Sent'}</span>${badges}`;
       body.appendChild(head);
 
@@ -480,8 +554,9 @@
       }
     });
 
-    adminSocket.on('messages_read', ({ readerId }) => {
+    adminSocket.on('messages_read', ({ readerId, pairId }) => {
       for (const m of state.messages) {
+        if (pairId != null && m.pair_id !== pairId) continue;
         if (m.sender_id !== readerId) m.is_read = 1;
       }
       renderMessages();
@@ -605,38 +680,15 @@
       pairCode1.value = '';
       pairName2.value = '';
       pairCode2.value = '';
+      const createdPairLabel = data.pairId ? `Pair #${data.pairId}` : 'New pair';
       showNotice(
-        `Created connected pair: ${data.users[0].displayName} (${data.users[0].accessCode}) & ${data.users[1].displayName} (${data.users[1].accessCode}).`
+        `Created ${createdPairLabel}: ${data.users[0].displayName} (${data.users[0].accessCode}) & ${data.users[1].displayName} (${data.users[1].accessCode}).`
       );
       await loadOverview();
     } catch {
       createUserAlert.textContent = 'Unable to reach server. Make sure node server.js is running.';
       createUserAlert.classList.remove('hidden');
     }
-  });
-
-  // Create single user (when 1 slot remains)
-  createUserForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    createUserAlert.classList.add('hidden');
-    const res = await fetch('/api/admin/users', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        displayName: newDisplayName.value.trim(),
-        accessCode: newAccessCode.value.trim(),
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      createUserAlert.textContent = data.error || 'Failed to create user code.';
-      createUserAlert.classList.remove('hidden');
-      return;
-    }
-    newDisplayName.value = '';
-    newAccessCode.value = '';
-    showNotice(`Created "${data.user.displayName}" with code ${data.user.accessCode}.`);
-    await loadOverview();
   });
 
   // Edit user modal
@@ -696,12 +748,16 @@
     }
   }
 
-  async function deleteUser(u) {
-    if (!confirm(`Delete "${u.displayName}" (code ${u.accessCode}) and all their messages?`)) return;
-    const res = await fetch(`/api/admin/users/${u.id}`, { method: 'DELETE' });
+  async function deletePair(pairId, members) {
+    const names = members.map((m) => `${m.displayName} (${m.accessCode})`).join(' & ');
+    if (!confirm(`Delete Pair #${pairId}: ${names} and all their private messages?`)) return;
+    const res = await fetch(`/api/admin/pairs/${pairId}`, { method: 'DELETE' });
     if (res.ok) {
-      showNotice(`Deleted "${u.displayName}".`);
+      showNotice(`Deleted Pair #${pairId}.`);
       await loadOverview();
+    } else {
+      const data = await res.json().catch(() => ({}));
+      showNotice(data.error || `Failed to delete Pair #${pairId}.`);
     }
   }
 
@@ -721,6 +777,9 @@
   });
 
   chatSearch.addEventListener('input', renderMessages);
+  if (chatPairFilter) {
+    chatPairFilter.addEventListener('change', renderMessages);
+  }
 
   async function updateSettings(patch) {
     studyCodeAlert.classList.add('hidden');

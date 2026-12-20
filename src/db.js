@@ -28,6 +28,7 @@ db.exec(`
     user_id TEXT NOT NULL UNIQUE COLLATE NOCASE,
     display_name TEXT NOT NULL,
     access_code TEXT UNIQUE,
+    pair_id INTEGER,
     password_hash TEXT NOT NULL DEFAULT '',
     is_active INTEGER NOT NULL DEFAULT 1,
     token_version INTEGER NOT NULL DEFAULT 1,
@@ -39,6 +40,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     sender_id INTEGER NOT NULL,
+    pair_id INTEGER,
     content TEXT NOT NULL DEFAULT '',
     attachment_url TEXT,
     attachment_name TEXT,
@@ -94,6 +96,10 @@ function ensureMigrations() {
     db.exec('ALTER TABLE users ADD COLUMN access_code TEXT');
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_access_code ON users(access_code)');
   }
+  if (!userCols.some((c) => c.name === 'pair_id')) {
+    db.exec('ALTER TABLE users ADD COLUMN pair_id INTEGER');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_users_pair_id ON users(pair_id)');
 
   const msgCols = db.prepare('PRAGMA table_info(messages)').all();
   if (!msgCols.some((c) => c.name === 'deleted_for_everyone')) {
@@ -109,6 +115,35 @@ function ensureMigrations() {
     db.exec('ALTER TABLE messages ADD COLUMN recipient_id INTEGER');
     db.exec('CREATE INDEX IF NOT EXISTS idx_messages_recipient_id ON messages(recipient_id)');
   }
+  if (!msgCols.some((c) => c.name === 'pair_id')) {
+    db.exec('ALTER TABLE messages ADD COLUMN pair_id INTEGER');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_messages_pair_id ON messages(pair_id)');
+
+  // Backfill existing users without pair_id into consecutive pairs (e.g., Priya & Dd -> Pair 1)
+  const unpairedUsers = db
+    .prepare('SELECT id FROM users WHERE pair_id IS NULL ORDER BY id ASC')
+    .all();
+  if (unpairedUsers.length > 0) {
+    const maxUserPair = db.prepare('SELECT COALESCE(MAX(pair_id), 0) AS m FROM users').get().m;
+    const maxMsgPair = db.prepare('SELECT COALESCE(MAX(pair_id), 0) AS m FROM messages').get().m;
+    let nextPair = Math.max(maxUserPair, maxMsgPair) + 1;
+    const setPairStmt = db.prepare('UPDATE users SET pair_id = ? WHERE id = ?');
+    for (let i = 0; i < unpairedUsers.length; i += 2) {
+      setPairStmt.run(nextPair, unpairedUsers[i].id);
+      if (unpairedUsers[i + 1]) {
+        setPairStmt.run(nextPair, unpairedUsers[i + 1].id);
+      }
+      nextPair += 1;
+    }
+  }
+
+  // Backfill existing messages without pair_id from their sender's pair_id
+  db.exec(`
+    UPDATE messages
+    SET pair_id = (SELECT users.pair_id FROM users WHERE users.id = messages.sender_id)
+    WHERE pair_id IS NULL
+  `);
 }
 
 ensureMigrations();
@@ -231,13 +266,28 @@ function updateAdminPassword(adminId, newPassword) {
   return getAdminById(adminId);
 }
 
-// --- Users (Strictly max 2, 4-digit access code) ---
+// --- Users (Pair-based, 4-digit access code) ---
+function getNextPairId() {
+  const maxUserPair = db.prepare('SELECT COALESCE(MAX(pair_id), 0) AS m FROM users').get().m;
+  const maxMsgPair = db.prepare('SELECT COALESCE(MAX(pair_id), 0) AS m FROM messages').get().m;
+  return Math.max(maxUserPair, maxMsgPair) + 1;
+}
+
 function getUsers() {
   return db
     .prepare(
-      'SELECT id, user_id, display_name, access_code, is_active, token_version, last_seen_at, created_at, updated_at FROM users ORDER BY id ASC'
+      'SELECT id, user_id, display_name, access_code, pair_id, is_active, token_version, last_seen_at, created_at, updated_at FROM users ORDER BY pair_id ASC, id ASC'
     )
     .all();
+}
+
+function getUsersByPairId(pairId) {
+  if (pairId == null) return [];
+  return db
+    .prepare(
+      'SELECT id, user_id, display_name, access_code, pair_id, is_active, token_version, last_seen_at, created_at, updated_at FROM users WHERE pair_id = ? ORDER BY id ASC'
+    )
+    .all(pairId);
 }
 
 function getUserById(id) {
@@ -292,8 +342,8 @@ function createUser({ displayName, accessCode }) {
 
 function createUserPair(user1, user2) {
   const count = db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
-  if (count !== 0) {
-    const err = new Error('Pair creation is only available when no users exist yet.');
+  if (count + 2 > MAX_USERS) {
+    const err = new Error(`Maximum limit reached: only ${MAX_USERS} users (${MAX_USERS / 2} pairs) are allowed.`);
     err.statusCode = 400;
     throw err;
   }
@@ -316,6 +366,19 @@ function createUserPair(user1, user2) {
     throw err;
   }
 
+  const conflict1 = getUserByAccessCode(code1);
+  if (conflict1) {
+    const err = new Error(`Code ${code1} is already assigned to "${conflict1.display_name}". Choose a different code.`);
+    err.statusCode = 409;
+    throw err;
+  }
+  const conflict2 = getUserByAccessCode(code2);
+  if (conflict2) {
+    const err = new Error(`Code ${code2} is already assigned to "${conflict2.display_name}". Choose a different code.`);
+    err.statusCode = 409;
+    throw err;
+  }
+
   const currentSettings = getSettings();
   if (currentSettings.studyCode && (code1 === currentSettings.studyCode || code2 === currentSettings.studyCode)) {
     const err = new Error(`Code ${currentSettings.studyCode} is reserved for Study Work mode. Choose a different code.`);
@@ -327,20 +390,50 @@ function createUserPair(user1, user2) {
   const name2 = String(user2.displayName || '').trim() || 'Person 2';
   const slug1 = (name1.toLowerCase().replace(/[^a-z0-9]+/g, '') || 'user1') + '_' + code1;
   const slug2 = (name2.toLowerCase().replace(/[^a-z0-9]+/g, '') || 'user2') + '_' + code2;
+  const pairId = getNextPairId();
 
   db.exec('BEGIN');
   try {
     const stmt = db.prepare(
-      'INSERT INTO users (user_id, display_name, access_code, password_hash) VALUES (?, ?, ?, ?)'
+      'INSERT INTO users (user_id, display_name, access_code, pair_id, password_hash) VALUES (?, ?, ?, ?, ?)'
     );
-    const r1 = stmt.run(slug1, name1, code1, '');
-    const r2 = stmt.run(slug2, name2, code2, '');
+    const r1 = stmt.run(slug1, name1, code1, pairId, '');
+    const r2 = stmt.run(slug2, name2, code2, pairId, '');
     db.exec('COMMIT');
     return [getUserById(r1.lastInsertRowid), getUserById(r2.lastInsertRowid)];
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
   }
+}
+
+function deleteUserPair(pairId) {
+  const numericPairId = Number(pairId);
+  if (!Number.isInteger(numericPairId) || numericPairId <= 0) {
+    const err = new Error('Invalid pair ID.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const usersInPair = getUsersByPairId(numericPairId);
+  if (usersInPair.length === 0) {
+    const err = new Error('Pair not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+  const attachments = db
+    .prepare('SELECT attachment_url FROM messages WHERE pair_id = ? AND attachment_url IS NOT NULL')
+    .all(numericPairId);
+
+  db.exec('BEGIN');
+  try {
+    db.prepare('DELETE FROM messages WHERE pair_id = ?').run(numericPairId);
+    db.prepare('DELETE FROM users WHERE pair_id = ?').run(numericPairId);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return { deletedUsers: usersInPair, attachments };
 }
 
 function updateUser(id, { displayName, accessCode, isActive }) {
@@ -432,6 +525,7 @@ function updateUserLastSeen(id) {
 // --- Messages ---
 function createMessage({
   senderId,
+  pairId = null,
   recipientId = null,
   content = '',
   attachmentUrl = null,
@@ -439,12 +533,17 @@ function createMessage({
   attachmentType = null,
   replyToId = null,
 }) {
+  let resolvedPairId = pairId;
+  if (resolvedPairId == null) {
+    const sender = getUserById(senderId);
+    resolvedPairId = sender ? sender.pair_id : null;
+  }
   const result = db
     .prepare(
-      `INSERT INTO messages (sender_id, recipient_id, content, attachment_url, attachment_name, attachment_type, reply_to_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO messages (sender_id, pair_id, recipient_id, content, attachment_url, attachment_name, attachment_type, reply_to_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(senderId, recipientId ?? null, content, attachmentUrl, attachmentName, attachmentType, replyToId);
+    .run(senderId, resolvedPairId ?? null, recipientId ?? null, content, attachmentUrl, attachmentName, attachmentType, replyToId);
 
   return getMessageById(result.lastInsertRowid);
 }
@@ -490,9 +589,16 @@ function getMessages(limit = 500) {
     .all(limit);
 }
 
-function getMessagesForRoom({ userId, peerId = null, limit = 500 }) {
-  if (!peerId) {
-    // Group Chat (recipient_id IS NULL)
+function getMessagesForRoom({ userId, pairId = null, peerId = null, limit = 500 }) {
+  let resolvedPairId = pairId;
+  if (resolvedPairId == null && userId != null) {
+    const u = getUserById(userId);
+    resolvedPairId = u ? u.pair_id : null;
+  }
+  if (resolvedPairId == null) {
+    return [];
+  }
+  if (peerId) {
     return db
       .prepare(
         `SELECT m.*,
@@ -507,13 +613,15 @@ function getMessagesForRoom({ userId, peerId = null, limit = 500 }) {
          LEFT JOIN users rec ON rec.id = m.recipient_id
          LEFT JOIN messages r ON r.id = m.reply_to_id
          LEFT JOIN users ru ON ru.id = r.sender_id
-         WHERE m.recipient_id IS NULL
+         WHERE m.pair_id = ?
+           AND ((m.sender_id = ? AND m.recipient_id = ?)
+             OR (m.sender_id = ? AND m.recipient_id = ?))
          ORDER BY m.id ASC
          LIMIT ?`
       )
-      .all(limit);
+      .all(resolvedPairId, userId, peerId, peerId, userId, limit);
   }
-  // 1-on-1 Private Chat between userId and peerId
+  // Private Pair Chat (scoped strictly to resolvedPairId)
   return db
     .prepare(
       `SELECT m.*,
@@ -528,12 +636,11 @@ function getMessagesForRoom({ userId, peerId = null, limit = 500 }) {
        LEFT JOIN users rec ON rec.id = m.recipient_id
        LEFT JOIN messages r ON r.id = m.reply_to_id
        LEFT JOIN users ru ON ru.id = r.sender_id
-       WHERE (m.sender_id = ? AND m.recipient_id = ?)
-          OR (m.sender_id = ? AND m.recipient_id = ?)
+       WHERE m.pair_id = ?
        ORDER BY m.id ASC
        LIMIT ?`
     )
-    .all(userId, peerId, peerId, userId, limit);
+    .all(resolvedPairId, limit);
 }
 
 function parseDeletedForUsers(raw) {
@@ -545,9 +652,10 @@ function parseDeletedForUsers(raw) {
   }
 }
 
-function deleteMessageForMe(messageId, userId) {
+function deleteMessageForMe(messageId, userId, pairId = null) {
   const msg = getMessageById(messageId);
   if (!msg) return null;
+  if (pairId != null && msg.pair_id !== pairId) return null;
   const list = parseDeletedForUsers(msg.deleted_for_users);
   if (!list.includes(userId)) {
     list.push(userId);
@@ -559,9 +667,12 @@ function deleteMessageForMe(messageId, userId) {
   return getMessageById(messageId);
 }
 
-function deleteMessageForEveryone(messageId, userId) {
+function deleteMessageForEveryone(messageId, userId, pairId = null) {
   const msg = getMessageById(messageId);
   if (!msg) return { error: 'Message not found.', statusCode: 404 };
+  if (pairId != null && msg.pair_id !== pairId) {
+    return { error: 'Message not found.', statusCode: 404 };
+  }
   if (msg.sender_id !== userId) {
     return { error: 'You can only delete your own messages for both.', statusCode: 403 };
   }
@@ -571,31 +682,41 @@ function deleteMessageForEveryone(messageId, userId) {
   return { message: getMessageById(messageId) };
 }
 
-function isAttachmentDeletedForEveryone(attachmentUrl) {
-  const row = db
-    .prepare('SELECT deleted_for_everyone FROM messages WHERE attachment_url = ? LIMIT 1')
+function getAttachmentMessageInfo(attachmentUrl) {
+  return db
+    .prepare('SELECT pair_id, deleted_for_everyone FROM messages WHERE attachment_url = ? LIMIT 1')
     .get(attachmentUrl);
+}
+
+function isAttachmentDeletedForEveryone(attachmentUrl) {
+  const row = getAttachmentMessageInfo(attachmentUrl);
   return Boolean(row && row.deleted_for_everyone);
 }
 
-function markMessagesReadBy(readerUserId, peerId = null) {
+function markMessagesReadBy(readerUserId, pairId = null, peerId = null) {
+  let resolvedPairId = pairId;
+  if (resolvedPairId == null && readerUserId != null) {
+    const u = getUserById(readerUserId);
+    resolvedPairId = u ? u.pair_id : null;
+  }
+  if (resolvedPairId == null) return 0;
   if (peerId) {
     const result = db
       .prepare(
         `UPDATE messages
          SET is_read = 1, read_at = datetime('now')
-         WHERE sender_id = ? AND recipient_id = ? AND is_read = 0`
+         WHERE pair_id = ? AND sender_id = ? AND recipient_id = ? AND is_read = 0`
       )
-      .run(peerId, readerUserId);
+      .run(resolvedPairId, peerId, readerUserId);
     return result.changes;
   }
   const result = db
     .prepare(
       `UPDATE messages
        SET is_read = 1, read_at = datetime('now')
-       WHERE recipient_id IS NULL AND sender_id != ? AND is_read = 0`
+       WHERE pair_id = ? AND sender_id != ? AND is_read = 0`
     )
-    .run(readerUserId);
+    .run(resolvedPairId, readerUserId);
   return result.changes;
 }
 
@@ -702,10 +823,12 @@ module.exports = {
   getAdminById,
   updateAdminPassword,
   getUsers,
+  getUsersByPairId,
   getUserById,
   getUserByAccessCode,
   createUser,
   createUserPair,
+  deleteUserPair,
   updateUser,
   revokeUserSessions,
   deleteUser,
@@ -718,6 +841,7 @@ module.exports = {
   parseDeletedForUsers,
   deleteMessageForMe,
   deleteMessageForEveryone,
+  getAttachmentMessageInfo,
   isAttachmentDeletedForEveryone,
   deleteMessage,
   clearAllMessages,

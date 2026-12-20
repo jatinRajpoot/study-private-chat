@@ -3,14 +3,28 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0284c7" />
   <title>Admin Portal — Private Duo Chat</title>
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <!-- ADMIN LOGIN -->
   <div id="adminLoginView" class="auth-wrapper">
     <div class="auth-card">
-      <div class="brand-badge">Administrator Access</div>
+      <div class="auth-top-bar">
+        <div class="brand-badge" style="margin-bottom: 0;">Administrator Access</div>
+        <div class="theme-switcher theme-switcher-compact" role="group" aria-label="Color theme">
+          <button type="button" class="theme-pill active" data-theme-option="sky-blue" aria-pressed="true" title="Sky Blue Theme">
+            <span class="theme-dot theme-dot-blue"></span>
+            <span class="theme-pill-label">Sky Blue</span>
+          </button>
+          <button type="button" class="theme-pill" data-theme-option="sky-green" aria-pressed="false" title="Sky Green Theme">
+            <span class="theme-dot theme-dot-green"></span>
+            <span class="theme-pill-label">Sky Green</span>
+          </button>
+        </div>
+      </div>
       <h1>Admin Portal</h1>
       <p class="subtitle">Manage chat users, monitor group &amp; 1-on-1 chats live, and control access.</p>
 
@@ -42,6 +56,16 @@
         <div id="adminStatusLine" class="partner-sub">Full access to users, live chat, and security controls</div>
       </div>
       <div class="header-actions">
+        <div class="theme-switcher" role="group" aria-label="Color theme">
+          <button type="button" class="theme-pill active" data-theme-option="sky-blue" aria-pressed="true" title="Sky Blue Theme">
+            <span class="theme-dot theme-dot-blue"></span>
+            <span class="theme-pill-label">Sky Blue</span>
+          </button>
+          <button type="button" class="theme-pill" data-theme-option="sky-green" aria-pressed="false" title="Sky Green Theme">
+            <span class="theme-dot theme-dot-green"></span>
+            <span class="theme-pill-label">Sky Green</span>
+          </button>
+        </div>
         <a href="/" class="btn btn-outline btn-sm" target="_blank">Open Chat Login ↗</a>
         <button id="adminLogoutBtn" class="btn btn-danger btn-sm">Logout</button>
       </div>
@@ -61,23 +85,23 @@
       <div class="grid-2">
         <div class="card">
           <div class="card-header">
-            <h2>Authorized Chat Users</h2>
-            <span id="slotsPill" class="pill pill-green">0 Users</span>
+            <h2>Authorized User Pairs</h2>
+            <span id="slotsPill" class="pill pill-green">0 Pairs</span>
           </div>
           <div id="usersList"></div>
         </div>
 
         <div class="card">
           <div class="card-header">
-            <h2 id="createCardTitle">Add New Chat User</h2>
-            <span class="pill pill-green">Group &amp; 1-on-1</span>
+            <h2 id="createCardTitle">Create New User Pair</h2>
+            <span class="pill pill-green">Private 1-on-1 Pair</span>
           </div>
           <div id="createUserAlert" class="alert alert-error hidden"></div>
 
-          <!-- PAIR CREATION FORM (quick start when 0 users exist) -->
+          <!-- PAIR CREATION FORM (users are always created in private pairs) -->
           <form id="createPairForm">
             <div class="user-card" style="margin-bottom: 12px;">
-              <div style="font-size:12px;font-weight:700;color:#a5b4fc;margin-bottom:10px;">PERSON 1</div>
+              <div class="section-label">PERSON 1</div>
               <div class="field">
                 <label for="pairName1">Name</label>
                 <input id="pairName1" type="text" placeholder="e.g. Person 1" required />
@@ -92,7 +116,7 @@
             </div>
 
             <div class="user-card" style="margin-bottom: 14px;">
-              <div style="font-size:12px;font-weight:700;color:#a5b4fc;margin-bottom:10px;">PERSON 2</div>
+              <div class="section-label">PERSON 2</div>
               <div class="field">
                 <label for="pairName2">Name</label>
                 <input id="pairName2" type="text" placeholder="e.g. Person 2" required />
@@ -109,29 +133,13 @@
             <div style="display:flex;gap:8px;margin-bottom:10px;">
               <button type="button" id="genBothCodesBtn" class="btn btn-outline btn-block">🎲 Generate Both Codes</button>
             </div>
-            <button id="createPairBtn" type="submit" class="btn btn-primary btn-block">Create First 2 Users</button>
+            <button id="createPairBtn" type="submit" class="btn btn-primary btn-block">+ Create New Pair</button>
           </form>
 
-          <!-- ADD USER FORM (always available once >= 1 user exists) -->
-          <form id="createUserForm" class="hidden">
-            <div class="field">
-              <label for="newDisplayName">User Name</label>
-              <input id="newDisplayName" type="text" placeholder="e.g. Alex" required />
-            </div>
-            <div class="field">
-              <label for="newAccessCode">4-Digit Code</label>
-              <div class="input-row">
-                <input id="newAccessCode" type="tel" inputmode="numeric" maxlength="4" pattern="\d{4}" placeholder="e.g. 5678" required />
-                <button type="button" id="genCreateCodeBtn" class="btn btn-outline btn-sm">🎲 Generate</button>
-              </div>
-            </div>
-            <button id="createUserBtn" type="submit" class="btn btn-primary btn-block">+ Create User</button>
-          </form>
-
-          <!-- COPY ALL CODES BOX (shown when >= 2 users exist) -->
+          <!-- COPY ALL CODES BOX (shown when >= 1 pair exists) -->
           <div id="pairReadyBox" class="hidden" style="margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border);">
             <div id="pairReadySummary" style="margin-bottom: 12px;"></div>
-            <button type="button" id="copyBothCodesBtn" class="btn btn-outline btn-block">Copy All Codes</button>
+            <button type="button" id="copyBothCodesBtn" class="btn btn-outline btn-block">Copy All Pair Codes</button>
           </div>
         </div>
       </div>
@@ -143,6 +151,9 @@
         <div class="card-header">
           <h2>Live Conversation Monitor</h2>
           <div class="header-actions">
+            <select id="chatPairFilter" style="padding:7px 11px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:13px;">
+              <option value="all">All Pairs</option>
+            </select>
             <input id="chatSearch" type="text" placeholder="Search messages..." style="padding:7px 11px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:13px;" />
             <button id="quickLockBtn" class="btn btn-outline btn-sm">Lock Chat</button>
             <a href="/api/admin/messages/export?format=txt" class="btn btn-outline btn-sm">Export TXT</a>

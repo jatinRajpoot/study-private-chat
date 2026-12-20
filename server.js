@@ -223,6 +223,7 @@ function safePublicUser(u) {
   return {
     id: u.id,
     displayName: u.display_name,
+    pairId: u.pair_id ?? null,
     isActive: Boolean(u.is_active),
     lastSeenAt: u.last_seen_at,
     createdAt: u.created_at,
@@ -279,10 +280,25 @@ function isUserOnline(userDbId) {
   return Boolean(set && set.size > 0);
 }
 
-function broadcastPresence() {
+function pairRoomName(pairId) {
+  return `pair:${pairId}`;
+}
+
+function broadcastPresence(targetPairId = null) {
   const rows = db.getUsers();
-  io.emit('presence_update', { users: rows.map(safePublicUser) });
   adminNs.emit('presence_update', { users: rows.map(safeAdminUser) });
+
+  // Only send each pair its own 2 users — never leak other pairs
+  const byPair = new Map();
+  for (const row of rows) {
+    if (row.pair_id == null) continue;
+    if (targetPairId != null && row.pair_id !== targetPairId) continue;
+    if (!byPair.has(row.pair_id)) byPair.set(row.pair_id, []);
+    byPair.get(row.pair_id).push(safePublicUser(row));
+  }
+  for (const [pid, pairUsers] of byPair.entries()) {
+    io.to(pairRoomName(pid)).emit('presence_update', { users: pairUsers });
+  }
 }
 
 function disconnectUserSockets(userDbId, reason = 'Your session was ended by admin.') {
@@ -368,7 +384,7 @@ function formatMessageForAdmin(m) {
   };
 }
 
-// Protected uploads route (only logged-in users or admin can view/download attachments)
+// Protected uploads route (only logged-in users in the same pair or admin can view/download attachments)
 app.get('/uploads/:filename', (req, res) => {
   const user = auth.verifyUserToken(req.cookies?.[auth.USER_COOKIE]);
   const admin = auth.verifyAdminToken(req.cookies?.[auth.ADMIN_COOKIE]);
@@ -377,8 +393,14 @@ app.get('/uploads/:filename', (req, res) => {
   }
   const filename = path.basename(req.params.filename);
   const urlPath = `/uploads/${filename}`;
-  if (!admin && db.isAttachmentDeletedForEveryone(urlPath)) {
-    return res.status(404).json({ error: 'File was deleted.' });
+  if (!admin) {
+    const info = db.getAttachmentMessageInfo(urlPath);
+    if (info && info.deleted_for_everyone) {
+      return res.status(404).json({ error: 'File was deleted.' });
+    }
+    if (info && info.pair_id != null && info.pair_id !== user.pair_id) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
   }
   const filePath = path.join(UPLOADS_DIR, filename);
   if (!fs.existsSync(filePath)) {
@@ -477,14 +499,14 @@ app.post('/api/auth/login', (req, res) => {
   db.addAuditLog('user', freshUser.display_name, 'LOGIN_SUCCESS', 'Logged in via 4-digit code', ip);
   adminNs.emit('audit_updated');
 
-  const allUsers = db.getUsers().map(safePublicUser);
-  const me = allUsers.find((u) => u.id === freshUser.id);
-  const partner = allUsers.find((u) => u.id !== freshUser.id) || null;
+  const pairUsers = db.getUsersByPairId(freshUser.pair_id).map(safePublicUser);
+  const me = pairUsers.find((u) => u.id === freshUser.id) || safePublicUser(freshUser);
+  const partner = pairUsers.find((u) => u.id !== freshUser.id) || null;
   res.json({
     mode: 'chat',
     user: me,
     partner,
-    users: allUsers,
+    users: pairUsers,
     settings: safeUserSettings(db.getSettings()),
   });
 });
@@ -522,14 +544,14 @@ app.post('/api/auth/logout', (req, res) => {
 app.get('/api/auth/me', (req, res) => {
   const user = auth.verifyUserToken(req.cookies?.[auth.USER_COOKIE]);
   if (user) {
-    const allUsers = db.getUsers().map(safePublicUser);
-    const me = allUsers.find((u) => u.id === user.id);
-    const partner = allUsers.find((u) => u.id !== user.id) || null;
+    const pairUsers = db.getUsersByPairId(user.pair_id).map(safePublicUser);
+    const me = pairUsers.find((u) => u.id === user.id) || safePublicUser(user);
+    const partner = pairUsers.find((u) => u.id !== user.id) || null;
     return res.json({
       mode: 'chat',
       user: me,
       partner,
-      users: allUsers,
+      users: pairUsers,
       settings: safeUserSettings(db.getSettings()),
     });
   }
@@ -657,15 +679,16 @@ app.delete('/api/study/notes/:id', auth.requireStudy, (req, res) => {
 });
 
 app.get('/api/messages', auth.requireUser, (req, res) => {
-  const rawPeer = req.query.peerId;
-  const peerId = rawPeer && rawPeer !== 'group' && Number.isInteger(Number(rawPeer)) ? Number(rawPeer) : null;
-  const changed = db.markMessagesReadBy(req.user.id, peerId);
+  const pairId = req.user.pair_id;
+  const changed = db.markMessagesReadBy(req.user.id, pairId, null);
   if (changed > 0) {
-    io.emit('messages_read', { readerId: req.user.id, peerId });
-    adminNs.emit('messages_read', { readerId: req.user.id, peerId });
+    if (pairId != null) {
+      io.to(pairRoomName(pairId)).emit('messages_read', { readerId: req.user.id, peerId: null, pairId });
+    }
+    adminNs.emit('messages_read', { readerId: req.user.id, peerId: null, pairId });
   }
   const messages = db
-    .getMessagesForRoom({ userId: req.user.id, peerId, limit: 500 })
+    .getMessagesForRoom({ userId: req.user.id, pairId, peerId: null, limit: 500 })
     .map((m) => formatMessageForUser(m, req.user.id))
     .filter(Boolean);
   res.json({ messages });
@@ -675,13 +698,14 @@ app.get('/api/messages', auth.requireUser, (req, res) => {
 app.post('/api/messages/:id/delete', auth.requireUser, (req, res) => {
   const id = Number(req.params.id);
   const scope = String(req.body?.scope || 'me').toLowerCase();
+  const pairId = req.user.pair_id;
 
   if (scope !== 'me' && scope !== 'both') {
     return res.status(400).json({ error: 'Invalid delete scope. Use "me" or "both".' });
   }
 
   if (scope === 'me') {
-    const updated = db.deleteMessageForMe(id, req.user.id);
+    const updated = db.deleteMessageForMe(id, req.user.id, pairId);
     if (!updated) {
       return res.status(404).json({ error: 'Message not found.' });
     }
@@ -697,7 +721,7 @@ app.post('/api/messages/:id/delete', auth.requireUser, (req, res) => {
     return res.json({ ok: true, id, scope: 'me' });
   }
 
-  const result = db.deleteMessageForEveryone(id, req.user.id);
+  const result = db.deleteMessageForEveryone(id, req.user.id, pairId);
   if (result.error) {
     return res.status(result.statusCode || 400).json({ error: result.error });
   }
@@ -709,7 +733,9 @@ app.post('/api/messages/:id/delete', auth.requireUser, (req, res) => {
     `Deleted message #${id} for both users (original still visible to admin)`,
     getClientIp(req)
   );
-  io.emit('message_deleted_for_everyone', { id });
+  if (pairId != null) {
+    io.to(pairRoomName(pairId)).emit('message_deleted_for_everyone', { id });
+  }
   adminNs.emit('message_updated_admin', formatMessageForAdmin(result.message));
   adminNs.emit('audit_updated');
   return res.json({ ok: true, id, scope: 'both' });
@@ -832,7 +858,7 @@ app.get('/api/admin/overview', auth.requireAdmin, (_req, res) => {
   });
 });
 
-// Create both connected users at once with their 4-digit codes
+// Create a new connected pair of users with their 4-digit codes
 app.post('/api/admin/users/pair', auth.requireAdmin, (req, res) => {
   const user1 = req.body?.user1 || {};
   const user2 = req.body?.user2 || {};
@@ -847,41 +873,47 @@ app.post('/api/admin/users/pair', auth.requireAdmin, (req, res) => {
       'admin',
       req.admin.username,
       'USER_PAIR_CREATED',
-      `Created connected pair: "${created[0].display_name}" & "${created[1].display_name}"`,
+      `Created Pair #${created[0].pair_id}: "${created[0].display_name}" & "${created[1].display_name}"`,
       getClientIp(req)
     );
-    broadcastPresence();
+    broadcastPresence(created[0].pair_id);
     adminNs.emit('audit_updated');
-    res.status(201).json({ users: created.map(safeAdminUser) });
+    res.status(201).json({ pairId: created[0].pair_id, users: created.map(safeAdminUser) });
   } catch (err) {
     res.status(err.statusCode || 400).json({ error: err.message });
   }
 });
 
-// Create one of the 2 allowed users with a 4-digit code
-app.post('/api/admin/users', auth.requireAdmin, (req, res) => {
-  const displayName = String(req.body?.displayName || '').trim();
-  const accessCode = req.body?.accessCode !== undefined ? String(req.body.accessCode).trim() : '';
+// Single-user creation is disabled — users must be created in pairs
+app.post('/api/admin/users', auth.requireAdmin, (_req, res) => {
+  return res.status(400).json({
+    error: 'Users can only be created in pairs. Please create a new pair of 2 users.',
+  });
+});
 
-  if (!displayName) {
-    return res.status(400).json({ error: 'Display name is required.' });
-  }
-  if (accessCode && !db.isValidCode(accessCode)) {
-    return res.status(400).json({ error: 'Access code must be exactly 4 digits (0-9).' });
-  }
-
+// Delete an entire user pair and its private messages
+app.delete('/api/admin/pairs/:pairId', auth.requireAdmin, (req, res) => {
+  const pairId = Number(req.params.pairId);
   try {
-    const created = db.createUser({ displayName, accessCode });
+    const { deletedUsers, attachments } = db.deleteUserPair(pairId);
+    for (const u of deletedUsers) {
+      disconnectUserSockets(u.id, 'Your pair was removed by the admin.');
+    }
+    for (const row of attachments) {
+      removeAttachmentFile(row.attachment_url);
+    }
+    const names = deletedUsers.map((u) => u.display_name).join(' & ');
     db.addAuditLog(
       'admin',
       req.admin.username,
-      'USER_CREATED',
-      `Created user "${created.display_name}" with 4-digit code`,
+      'USER_PAIR_DELETED',
+      `Deleted Pair #${pairId} (${names})`,
       getClientIp(req)
     );
     broadcastPresence();
+    adminNs.emit('messages_sync_required');
     adminNs.emit('audit_updated');
-    res.status(201).json({ user: safeAdminUser(created) });
+    res.json({ ok: true, pairId });
   } catch (err) {
     res.status(err.statusCode || 400).json({ error: err.message });
   }
@@ -1001,7 +1033,11 @@ app.delete('/api/admin/messages/:id', auth.requireAdmin, (req, res) => {
     `Deleted message #${id} from "${deleted.sender_user_id}"`,
     getClientIp(req)
   );
-  io.emit('message_deleted', { id });
+  if (deleted.pair_id != null) {
+    io.to(pairRoomName(deleted.pair_id)).emit('message_deleted', { id });
+  } else {
+    io.emit('message_deleted', { id });
+  }
   adminNs.emit('message_deleted', { id });
   adminNs.emit('audit_updated');
   res.json({ ok: true, id });
@@ -1177,6 +1213,10 @@ io.use((socket, next) => {
 
 io.on('connection', (socket) => {
   const userId = socket.user.id;
+  const pairId = socket.user.pair_id ?? null;
+  if (pairId != null) {
+    socket.join(pairRoomName(pairId));
+  }
   if (disconnectCallTimers.has(userId)) {
     clearTimeout(disconnectCallTimers.get(userId));
     disconnectCallTimers.delete(userId);
@@ -1186,7 +1226,7 @@ io.on('connection', (socket) => {
   }
   onlineUserSockets.get(userId).add(socket);
   db.updateUserLastSeen(userId);
-  broadcastPresence();
+  broadcastPresence(pairId);
 
   socket.on('send_message', (payload = {}, ack) => {
     // Re-check user status and chat lock
@@ -1208,10 +1248,7 @@ io.on('connection', (socket) => {
     const attachmentName = payload.attachmentName ? String(payload.attachmentName).slice(0, 200) : null;
     const attachmentType = payload.attachmentType ? String(payload.attachmentType).slice(0, 100) : null;
     const replyToId = payload.replyToId ? Number(payload.replyToId) : null;
-    const recipientId =
-      payload.recipientId && Number.isInteger(Number(payload.recipientId)) && Number(payload.recipientId) !== userId
-        ? Number(payload.recipientId)
-        : null;
+    const activePairId = freshUser.pair_id ?? null;
 
     if (!content && !attachmentUrl) {
       if (typeof ack === 'function') ack({ error: 'Message cannot be empty.' });
@@ -1220,7 +1257,8 @@ io.on('connection', (socket) => {
 
     const msg = db.createMessage({
       senderId: userId,
-      recipientId,
+      pairId: activePairId,
+      recipientId: null,
       content,
       attachmentUrl,
       attachmentName,
@@ -1232,17 +1270,9 @@ io.on('connection', (socket) => {
       ? { ...msg, clientTempId: String(payload.clientTempId) }
       : msg;
 
-    // Route 1-on-1 DMs only to the recipient (and sender's other sockets); broadcast Group Chat to everyone
-    if (recipientId) {
-      emitToOtherUser(userId, 'new_message', outMsg, recipientId);
-      const mySockets = onlineUserSockets.get(userId);
-      if (mySockets) {
-        for (const s of mySockets) {
-          if (s !== socket) s.emit('new_message', outMsg);
-        }
-      }
-    } else {
-      socket.broadcast.emit('new_message', outMsg);
+    // Route strictly within this user's own pair room
+    if (activePairId != null) {
+      socket.to(pairRoomName(activePairId)).emit('new_message', outMsg);
     }
     adminNs.emit('new_message', formatMessageForAdmin(outMsg));
     if (typeof ack === 'function') {
@@ -1252,36 +1282,32 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('typing', ({ isTyping, recipientId } = {}) => {
-    const targetId =
-      recipientId && Number.isInteger(Number(recipientId)) ? Number(recipientId) : null;
-    const payload = {
+  socket.on('typing', ({ isTyping } = {}) => {
+    if (pairId == null) return;
+    socket.to(pairRoomName(pairId)).emit('partner_typing', {
       userId,
       isTyping: Boolean(isTyping),
-      recipientId: targetId,
-    };
-    if (targetId) {
-      emitToOtherUser(userId, 'partner_typing', payload, targetId);
-    } else {
-      socket.broadcast.emit('partner_typing', payload);
-    }
+      recipientId: null,
+    });
   });
 
-  socket.on('mark_read', ({ peerId } = {}) => {
-    const targetPeer = peerId && Number.isInteger(Number(peerId)) ? Number(peerId) : null;
-    const changed = db.markMessagesReadBy(userId, targetPeer);
+  socket.on('mark_read', () => {
+    if (pairId == null) return;
+    const changed = db.markMessagesReadBy(userId, pairId, null);
     if (changed > 0) {
-      io.emit('messages_read', { readerId: userId, peerId: targetPeer });
-      adminNs.emit('messages_read', { readerId: userId, peerId: targetPeer });
+      io.to(pairRoomName(pairId)).emit('messages_read', { readerId: userId, peerId: null, pairId });
+      adminNs.emit('messages_read', { readerId: userId, peerId: null, pairId });
     }
   });
 
-  function emitToOtherUser(senderId, event, data, targetUserId = null) {
+  function emitToPairPartner(senderId, event, data) {
+    if (pairId == null) return 0;
+    const pairMembers = db.getUsersByPairId(pairId);
     let delivered = 0;
-    const target = targetUserId && Number.isInteger(Number(targetUserId)) ? Number(targetUserId) : null;
-    for (const [uid, sockets] of onlineUserSockets.entries()) {
-      if (uid === senderId) continue;
-      if (target !== null && uid !== target) continue;
+    for (const member of pairMembers) {
+      if (member.id === senderId) continue;
+      const sockets = onlineUserSockets.get(member.id);
+      if (!sockets) continue;
       for (const s of sockets) {
         s.emit(event, data);
         delivered += 1;
@@ -1290,37 +1316,26 @@ io.on('connection', (socket) => {
     return delivered;
   }
 
-  function logMissedCallMessage(callType, recipientId = null) {
+  function logMissedCallMessage(callType) {
     const cleanType = callType === 'video' ? 'video' : 'audio';
-    const cleanRecipient =
-      recipientId && Number.isInteger(Number(recipientId)) && Number(recipientId) !== userId
-        ? Number(recipientId)
-        : null;
     const msg = db.createMessage({
       senderId: userId,
-      recipientId: cleanRecipient,
+      pairId,
+      recipientId: null,
       content: cleanType === 'video' ? 'Missed video call' : 'Missed voice call',
       attachmentUrl: null,
       attachmentName: null,
       attachmentType: cleanType === 'video' ? 'call/missed-video' : 'call/missed-audio',
       replyToId: null,
     });
-    if (cleanRecipient) {
-      emitToOtherUser(userId, 'new_message', msg, cleanRecipient);
-      const mySockets = onlineUserSockets.get(userId);
-      if (mySockets) {
-        for (const s of mySockets) {
-          s.emit('new_message', msg);
-        }
-      }
-    } else {
-      io.emit('new_message', msg);
+    if (pairId != null) {
+      io.to(pairRoomName(pairId)).emit('new_message', msg);
     }
     adminNs.emit('new_message', formatMessageForAdmin(msg));
     return msg;
   }
 
-  // --- WebRTC Audio / Video Call Signaling ---
+  // --- WebRTC Audio / Video Call Signaling (strictly within own pair) ---
   socket.on('call_missed', (payload = {}, ack) => {
     const freshUser = db.getUserById(userId);
     if (!freshUser || !freshUser.is_active) {
@@ -1333,8 +1348,7 @@ io.on('connection', (socket) => {
       return;
     }
     const callType = payload.callType === 'video' ? 'video' : 'audio';
-    const recipientId = payload.recipientId ? Number(payload.recipientId) : null;
-    const msg = logMissedCallMessage(callType, recipientId);
+    const msg = logMissedCallMessage(callType);
     if (typeof ack === 'function') ack({ ok: true, message: msg });
   });
 
@@ -1350,20 +1364,13 @@ io.on('connection', (socket) => {
       return;
     }
     const callType = payload.callType === 'video' ? 'video' : 'audio';
-    const targetUserId = payload.targetUserId ? Number(payload.targetUserId) : null;
-    const recipientId = payload.recipientId ? Number(payload.recipientId) : null;
-    const delivered = emitToOtherUser(
-      userId,
-      'call_offer',
-      {
-        fromUserId: userId,
-        callType,
-        offer: payload.offer,
-      },
-      targetUserId
-    );
+    const delivered = emitToPairPartner(userId, 'call_offer', {
+      fromUserId: userId,
+      callType,
+      offer: payload.offer,
+    });
     if (delivered === 0) {
-      const msg = logMissedCallMessage(callType, recipientId);
+      const msg = logMissedCallMessage(callType);
       if (typeof ack === 'function') ack({ ok: false, missed: true, message: msg });
       return;
     }
@@ -1371,79 +1378,49 @@ io.on('connection', (socket) => {
   });
 
   socket.on('call_answer', (payload = {}) => {
-    emitToOtherUser(
-      userId,
-      'call_answer',
-      {
-        fromUserId: userId,
-        answer: payload.answer,
-      },
-      payload.targetUserId
-    );
+    emitToPairPartner(userId, 'call_answer', {
+      fromUserId: userId,
+      answer: payload.answer,
+    });
   });
 
   socket.on('call_ice_candidate', (payload = {}) => {
     if (!payload.candidate) return;
-    emitToOtherUser(
-      userId,
-      'call_ice_candidate',
-      {
-        fromUserId: userId,
-        candidate: payload.candidate,
-      },
-      payload.targetUserId
-    );
+    emitToPairPartner(userId, 'call_ice_candidate', {
+      fromUserId: userId,
+      candidate: payload.candidate,
+    });
   });
 
   socket.on('call_renegotiate', (payload = {}) => {
     if (!payload.offer) return;
-    emitToOtherUser(
-      userId,
-      'call_renegotiate',
-      {
-        fromUserId: userId,
-        offer: payload.offer,
-        iceRestart: Boolean(payload.iceRestart),
-      },
-      payload.targetUserId
-    );
+    emitToPairPartner(userId, 'call_renegotiate', {
+      fromUserId: userId,
+      offer: payload.offer,
+      iceRestart: Boolean(payload.iceRestart),
+    });
   });
 
   socket.on('call_renegotiate_answer', (payload = {}) => {
     if (!payload.answer) return;
-    emitToOtherUser(
-      userId,
-      'call_renegotiate_answer',
-      {
-        fromUserId: userId,
-        answer: payload.answer,
-      },
-      payload.targetUserId
-    );
+    emitToPairPartner(userId, 'call_renegotiate_answer', {
+      fromUserId: userId,
+      answer: payload.answer,
+    });
   });
 
   socket.on('call_decline', (payload = {}) => {
-    emitToOtherUser(
-      userId,
-      'call_decline',
-      {
-        fromUserId: userId,
-        reason: String(payload.reason || 'Call declined').slice(0, 120),
-      },
-      payload.targetUserId
-    );
+    emitToPairPartner(userId, 'call_decline', {
+      fromUserId: userId,
+      reason: String(payload.reason || 'Call declined').slice(0, 120),
+    });
   });
 
   socket.on('call_end', (payload = {}) => {
-    emitToOtherUser(
-      userId,
-      'call_end',
-      {
-        fromUserId: userId,
-        reason: String(payload.reason || 'Call ended').slice(0, 120),
-      },
-      payload.targetUserId
-    );
+    emitToPairPartner(userId, 'call_end', {
+      fromUserId: userId,
+      reason: String(payload.reason || 'Call ended').slice(0, 120),
+    });
   });
 
   socket.on('disconnect', () => {
@@ -1459,14 +1436,14 @@ io.on('connection', (socket) => {
         const timer = setTimeout(() => {
           disconnectCallTimers.delete(userId);
           if (!isUserOnline(userId)) {
-            emitToOtherUser(userId, 'call_end', { fromUserId: userId, reason: 'User disconnected' });
+            emitToPairPartner(userId, 'call_end', { fromUserId: userId, reason: 'User disconnected' });
           }
         }, 8000);
         disconnectCallTimers.set(userId, timer);
       }
     }
     db.updateUserLastSeen(userId);
-    broadcastPresence();
+    broadcastPresence(pairId);
   });
 });
 
