@@ -661,6 +661,41 @@
     }
   }
 
+  function formatRelativeAgo(iso) {
+    const ms = parseUtcMs(iso);
+    if (!ms) return 'Never';
+    const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (sec < 15) return 'Just now';
+    if (sec < 60) return `${sec}s ago`;
+    const mins = Math.floor(sec / 60);
+    if (mins < 60) return `${mins} min ago`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `${hrs}h ago`;
+    const days = Math.floor(hrs / 24);
+    return `${days}d ago`;
+  }
+
+  function formatShortTime(iso) {
+    const ms = parseUtcMs(iso);
+    if (!ms) return '';
+    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+
+  function drawRoundedRect(ctx, x, y, w, h, r) {
+    const rad = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.lineTo(x + w - rad, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+    ctx.lineTo(x + w, y + h - rad);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+    ctx.lineTo(x + rad, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+    ctx.lineTo(x, y + rad);
+    ctx.quadraticCurveTo(x, y, x + rad, y);
+    ctx.closePath();
+  }
+
   function formatDistance(meters) {
     const m = Number(meters || 0);
     if (!Number.isFinite(m) || m <= 0) return '0 m';
@@ -883,6 +918,79 @@
     ctx.beginPath();
     ctx.arc(curPt.x, curPt.y, 6.5, 0, Math.PI * 2);
     ctx.fill();
+
+    // 5. Floating live status pill right above the pin (Moving / Stopped + Just now / X min ago + time)
+    const motionWord =
+      motionKey === 'driving'
+        ? 'Driving'
+        : motionKey === 'running'
+          ? 'Running'
+          : motionKey === 'walking'
+            ? 'Moving'
+            : 'Stopped';
+    const speedPart =
+      selected.speed != null && selected.speed > 0.4 ? ` (${(selected.speed * 3.6).toFixed(0)} km/h)` : '';
+    const line1 = `${selected.displayName || 'User'} • ${motionWord}${speedPart}`;
+    const agoText = formatRelativeAgo(selected.updatedAt);
+    const clockText = formatShortTime(selected.updatedAt);
+    const line2 = clockText ? `${agoText} • ${clockText}` : agoText;
+
+    ctx.save();
+    ctx.font = '600 12px system-ui, -apple-system, sans-serif';
+    const w1 = ctx.measureText(line1).width;
+    ctx.font = '500 11px system-ui, -apple-system, sans-serif';
+    const w2 = ctx.measureText(line2).width;
+
+    const padX = 11;
+    const dotSpace = 12;
+    const boxW = Math.ceil(Math.max(w1 + dotSpace, w2) + padX * 2);
+    const boxH = 40;
+    const pointerH = 6;
+    const boxX = Math.max(8, Math.min(cssW - boxW - 8, Math.round(curPt.x - boxW / 2)));
+    const boxY = Math.max(8, Math.round(curPt.y - 20 - pointerH - boxH));
+
+    // Shadow + pill background
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+    ctx.shadowBlur = 10;
+    ctx.shadowOffsetY = 3;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+    drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 10);
+    ctx.fill();
+
+    // Pointer triangle
+    const tipX = Math.max(boxX + 12, Math.min(boxX + boxW - 12, Math.round(curPt.x)));
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.beginPath();
+    ctx.moveTo(tipX - 6, boxY + boxH - 0.5);
+    ctx.lineTo(tipX + 6, boxY + boxH - 0.5);
+    ctx.lineTo(tipX, boxY + boxH + pointerH);
+    ctx.closePath();
+    ctx.fill();
+
+    // Crisp border
+    ctx.strokeStyle = isLiveNow ? 'rgba(16, 185, 129, 0.55)' : 'rgba(148, 163, 184, 0.35)';
+    ctx.lineWidth = 1;
+    drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 10);
+    ctx.stroke();
+
+    // Status dot + Line 1
+    ctx.fillStyle = isMoving ? '#10b981' : isLiveNow ? '#38bdf8' : '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(boxX + padX + 3, boxY + 14, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '600 12px system-ui, -apple-system, sans-serif';
+    ctx.fillText(line1, boxX + padX + dotSpace, boxY + 14);
+
+    // Line 2 (Just now / 1 min ago • 11:56 PM)
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '500 11px system-ui, -apple-system, sans-serif';
+    ctx.fillText(line2, boxX + padX, boxY + 29);
+    ctx.restore();
 
     ctx.restore();
   }
