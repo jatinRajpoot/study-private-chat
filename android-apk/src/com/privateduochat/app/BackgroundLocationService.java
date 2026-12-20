@@ -87,12 +87,18 @@ public class BackgroundLocationService extends Service {
     private LocationManager locationManager;
     private LocationListener locationListener;
     private Location bestCurrentLocation;
+    private Location previousMotionLocation;
+    private float computedSpeedMps = 0f;
+    private float computedBearingDeg = -1f;
+    private String lastDispatchedMotionState = "stationary";
     private boolean locationUpdatesActive = false;
 
     private SensorManager sensorManager;
     private SensorEventListener stepSensorListener;
     private int sessionSteps = 0;
     private float initialStepCounterBase = -1f;
+    private float accelFilteredMag = 9.81f;
+    private long lastAccelStepAt = 0L;
     private final List<Long> recentStepTimestamps = new ArrayList<>();
     private long lastStepDispatchAt = 0L;
 
@@ -426,8 +432,11 @@ public class BackgroundLocationService extends Service {
             @Override
             public void onLocationChanged(Location location) {
                 if (isBetterLocation(location, bestCurrentLocation)) {
+                    updateDerivedMotionFromLocation(location);
                     bestCurrentLocation = location;
-                    dispatchLocation(location, false);
+                    String nextMotion = computeMotionState(location, computeStepCadence());
+                    boolean motionChanged = !nextMotion.equals(lastDispatchedMotionState);
+                    dispatchLocation(location, motionChanged, motionChanged);
                 }
             }
 
@@ -480,8 +489,31 @@ public class BackgroundLocationService extends Service {
         return (recentStepTimestamps.size() * 60000.0) / spanMs;
     }
 
+    private void updateDerivedMotionFromLocation(Location next) {
+        if (next == null) return;
+        if (next.hasSpeed() && next.getSpeed() >= 0f) {
+            computedSpeedMps = next.getSpeed();
+        } else if (previousMotionLocation != null) {
+            float dtSec = (next.getTime() - previousMotionLocation.getTime()) / 1000f;
+            if (dtSec >= 0.5f && dtSec <= 60f) {
+                float dist = previousMotionLocation.distanceTo(next);
+                float accGate = next.hasAccuracy() && next.getAccuracy() > 40f ? 6f : 2f;
+                if (dist >= accGate && dist < dtSec * 45f) {
+                    computedSpeedMps = dist / dtSec;
+                    computedBearingDeg = (previousMotionLocation.bearingTo(next) + 360f) % 360f;
+                } else if (dist < accGate) {
+                    computedSpeedMps = 0f;
+                }
+            }
+        }
+        if (next.hasBearing()) {
+            computedBearingDeg = next.getBearing();
+        }
+        previousMotionLocation = next;
+    }
+
     private String computeMotionState(Location loc, double cadence) {
-        float speed = (loc != null && loc.hasSpeed()) ? loc.getSpeed() : 0f;
+        float speed = (loc != null && loc.hasSpeed()) ? loc.getSpeed() : computedSpeedMps;
         long now = System.currentTimeMillis();
         boolean steppedRecently = !recentStepTimestamps.isEmpty()
                 && (now - recentStepTimestamps.get(recentStepTimestamps.size() - 1) <= 6000L);
@@ -529,7 +561,10 @@ public class BackgroundLocationService extends Service {
             if (sensorManager == null) return;
             Sensor detector = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR);
             Sensor counter = detector == null ? sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER) : null;
-            Sensor chosen = detector != null ? detector : counter;
+            Sensor accel = (detector == null && counter == null)
+                    ? sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+                    : null;
+            Sensor chosen = detector != null ? detector : (counter != null ? counter : accel);
             if (chosen == null) return;
 
             stepSensorListener = new SensorEventListener() {
@@ -537,10 +572,11 @@ public class BackgroundLocationService extends Service {
                 public void onSensorChanged(SensorEvent event) {
                     if (event == null || event.values == null || event.values.length == 0) return;
                     long now = System.currentTimeMillis();
-                    if (event.sensor.getType() == Sensor.TYPE_STEP_DETECTOR) {
+                    int type = event.sensor.getType();
+                    if (type == Sensor.TYPE_STEP_DETECTOR) {
                         sessionSteps += 1;
                         recentStepTimestamps.add(now);
-                    } else if (event.sensor.getType() == Sensor.TYPE_STEP_COUNTER) {
+                    } else if (type == Sensor.TYPE_STEP_COUNTER) {
                         float total = event.values[0];
                         if (initialStepCounterBase < 0f) {
                             initialStepCounterBase = total;
@@ -553,10 +589,25 @@ public class BackgroundLocationService extends Service {
                                 recentStepTimestamps.add(now);
                             }
                         }
+                    } else if (type == Sensor.TYPE_ACCELEROMETER && event.values.length >= 3) {
+                        float mag = (float) Math.sqrt(
+                                event.values[0] * event.values[0]
+                                        + event.values[1] * event.values[1]
+                                        + event.values[2] * event.values[2]
+                        );
+                        accelFilteredMag = accelFilteredMag * 0.85f + mag * 0.15f;
+                        float delta = mag - accelFilteredMag;
+                        if (delta > 1.85f && now - lastAccelStepAt >= 350L) {
+                            lastAccelStepAt = now;
+                            sessionSteps += 1;
+                            recentStepTimestamps.add(now);
+                        } else {
+                            return;
+                        }
                     }
-                    if (bestCurrentLocation != null && now - lastStepDispatchAt >= 3000L) {
+                    if (bestCurrentLocation != null && now - lastStepDispatchAt >= 2500L) {
                         lastStepDispatchAt = now;
-                        dispatchLocation(bestCurrentLocation, false);
+                        dispatchLocation(bestCurrentLocation, false, !activityInForeground);
                     }
                 }
 
@@ -627,12 +678,18 @@ public class BackgroundLocationService extends Service {
             obj.put("latitude", loc.getLatitude());
             obj.put("longitude", loc.getLongitude());
             if (loc.hasAccuracy()) obj.put("accuracy", loc.getAccuracy());
-            if (loc.hasSpeed()) obj.put("speed", loc.getSpeed());
-            if (loc.hasBearing()) obj.put("heading", loc.getBearing());
+            float effSpeed = loc.hasSpeed() ? loc.getSpeed() : computedSpeedMps;
+            obj.put("speed", Math.max(0f, effSpeed));
+            if (loc.hasBearing()) {
+                obj.put("heading", loc.getBearing());
+            } else if (computedBearingDeg >= 0f) {
+                obj.put("heading", computedBearingDeg);
+            }
             obj.put("provider", loc.getProvider() != null ? loc.getProvider() : "gps");
             obj.put("steps", sessionSteps);
             obj.put("cadence", Math.round(cadence * 10.0) / 10.0);
             obj.put("motionState", motionState);
+            lastDispatchedMotionState = motionState;
             attachDeviceAndBattery(obj);
             obj.put("status", "active");
             obj.put("errorMessage", "");

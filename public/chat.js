@@ -429,6 +429,68 @@
     return out;
   }
 
+  // Real-time accelerometer motion & step detector for web / browser / older APK clients
+  (function initWebMotionSensor() {
+    if (typeof window === 'undefined' || !('DeviceMotionEvent' in window)) return;
+    let filteredMag = 9.81;
+    let lastPeakAt = 0;
+    let lastMotionPushAt = 0;
+    const recentStepTimes = [];
+    let stationaryResetTimer = null;
+
+    function computeWebCadence(now) {
+      while (recentStepTimes.length > 0 && now - recentStepTimes[0] > 20000) {
+        recentStepTimes.shift();
+      }
+      if (recentStepTimes.length < 2) return 0;
+      const spanMs = Math.max(2000, now - recentStepTimes[0]);
+      return Math.min(200, Math.round((recentStepTimes.length * 60000) / spanMs));
+    }
+
+    window.addEventListener('devicemotion', (ev) => {
+      if (hasAndroidNativeLocationBridge()) return;
+      if (!lastKnownLocationPayload || !isLocationAllowed()) return;
+      const acc = ev.accelerationIncludingGravity || ev.acceleration;
+      if (!acc || acc.x == null || acc.y == null || acc.z == null) return;
+      const mag = Math.sqrt(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
+      filteredMag = filteredMag * 0.85 + mag * 0.15;
+      const delta = mag - filteredMag;
+      const now = Date.now();
+      if (delta > 1.85 && now - lastPeakAt >= 350) {
+        lastPeakAt = now;
+        webEstimatedSteps += 1;
+        recentStepTimes.push(now);
+        const cadence = computeWebCadence(now);
+        const nextMotion = cadence >= 135 ? 'running' : 'walking';
+        lastKnownLocationPayload = {
+          ...lastKnownLocationPayload,
+          steps: Math.max(webEstimatedSteps, lastKnownLocationPayload.steps || 0),
+          cadence,
+          motionState: lastKnownLocationPayload.motionState === 'driving' ? 'driving' : nextMotion,
+        };
+        if (now - lastMotionPushAt >= 2500) {
+          lastMotionPushAt = now;
+          emitLocationPayload(lastKnownLocationPayload, true);
+        }
+        clearTimeout(stationaryResetTimer);
+        stationaryResetTimer = setTimeout(() => {
+          if (
+            lastKnownLocationPayload &&
+            lastKnownLocationPayload.motionState !== 'stationary' &&
+            Date.now() - lastPeakAt >= 6500
+          ) {
+            lastKnownLocationPayload = {
+              ...lastKnownLocationPayload,
+              cadence: 0,
+              motionState: 'stationary',
+            };
+            emitLocationPayload(lastKnownLocationPayload, true);
+          }
+        }, 7000);
+      }
+    });
+  })();
+
   function getSavedLocationToken() {
     try {
       const tok = localStorage.getItem(BG_LOCATION_TOKEN_KEY);

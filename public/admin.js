@@ -209,6 +209,7 @@
   let mapIsDragging = false;
   let mapDragStart = null;
   let mapAnimFrame = null;
+  let animatedPinPos = null; // { userId, lat, lng } for smooth live motion gliding
   const osmTileCache = new Map();
   let adminSocket = null;
   let noticeTimer = null;
@@ -793,8 +794,23 @@
       return { x: wp.x - topLeftX, y: wp.y - topLeftY };
     };
 
-    // 2. GPS accuracy radius circle (live location only — no green trail/footprints)
-    const curPt = project(selected.latitude, selected.longitude);
+    // 2. Smoothly glide live pin to latest coordinates (live motion)
+    if (!animatedPinPos || animatedPinPos.userId !== selected.userId) {
+      animatedPinPos = { userId: selected.userId, lat: selected.latitude, lng: selected.longitude };
+    } else {
+      const dLat = selected.latitude - animatedPinPos.lat;
+      const dLng = selected.longitude - animatedPinPos.lng;
+      if (Math.abs(dLat) > 0.01 || Math.abs(dLng) > 0.01) {
+        animatedPinPos.lat = selected.latitude;
+        animatedPinPos.lng = selected.longitude;
+      } else {
+        animatedPinPos.lat += dLat * 0.18;
+        animatedPinPos.lng += dLng * 0.18;
+      }
+    }
+
+    // 3. GPS accuracy radius circle (live location only — no green trail/footprints)
+    const curPt = project(animatedPinPos.lat, animatedPinPos.lng);
     if (selected.accuracy != null && selected.accuracy > 0) {
       const metersPerPx =
         (156543.03392 * Math.cos((selected.latitude * Math.PI) / 180)) / Math.pow(2, mapZoom);
@@ -824,24 +840,40 @@
       ctx.restore();
     }
 
-    // 4. Animated pulsing live pin
+    // 4. Animated pulsing live pin (reflects live motion state)
     const isLiveNow = (selected.online && selected.status === 'active') || isBackgroundLive(selected);
-    const pulse = (Math.sin(Date.now() / 360) + 1) / 2;
+    const motionKey = String(selected.motionState || 'stationary').toLowerCase();
+    const isMoving = motionKey === 'walking' || motionKey === 'running' || motionKey === 'driving';
+    const pulseSpeed = isMoving ? 220 : 380;
+    const pulse = (Math.sin(Date.now() / pulseSpeed) + 1) / 2;
+    const pinColor = !isLiveNow
+      ? '#f59e0b'
+      : motionKey === 'driving'
+        ? '#ef4444'
+        : motionKey === 'running'
+          ? '#f97316'
+          : '#10b981';
     if (isLiveNow) {
-      ctx.fillStyle = `rgba(16, 185, 129, ${(0.35 - pulse * 0.25).toFixed(2)})`;
+      const glowRgba =
+        motionKey === 'driving'
+          ? `rgba(239, 68, 68, ${(0.42 - pulse * 0.28).toFixed(2)})`
+          : motionKey === 'running'
+            ? `rgba(249, 115, 22, ${(0.42 - pulse * 0.28).toFixed(2)})`
+            : `rgba(16, 185, 129, ${(0.38 - pulse * 0.25).toFixed(2)})`;
+      ctx.fillStyle = glowRgba;
       ctx.beginPath();
-      ctx.arc(curPt.x, curPt.y, 12 + pulse * 14, 0, Math.PI * 2);
+      ctx.arc(curPt.x, curPt.y, 12 + pulse * (isMoving ? 18 : 13), 0, Math.PI * 2);
       ctx.fill();
     }
 
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
-    ctx.arc(curPt.x, curPt.y, 9, 0, Math.PI * 2);
+    ctx.arc(curPt.x, curPt.y, 9.5, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = isLiveNow ? '#10b981' : '#f59e0b';
+    ctx.fillStyle = pinColor;
     ctx.beginPath();
-    ctx.arc(curPt.x, curPt.y, 6.2, 0, Math.PI * 2);
+    ctx.arc(curPt.x, curPt.y, 6.5, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.restore();
@@ -961,9 +993,10 @@
     locationMapFrameWrap.classList.remove('hidden');
 
     if (mapMotionHud) {
+      const speedKmh = selected.speed != null && selected.speed > 0.3 ? ` • ${(selected.speed * 3.6).toFixed(1)} km/h` : '';
       const stepsStr = selected.steps > 0 ? ` • 👣 ${selected.steps} steps` : '';
       const cadStr = selected.cadence > 0 ? ` (${Math.round(selected.cadence)}/min)` : '';
-      mapMotionHud.textContent = `${motion.icon} ${motion.label}${stepsStr}${cadStr}`;
+      mapMotionHud.textContent = `${motion.icon} ${motion.label}${speedKmh}${stepsStr}${cadStr}`;
     }
 
     if (mapAutoFollow || !mapCenter) {
@@ -1044,8 +1077,10 @@
         isIp && loc.errorMessage
           ? `<div class="partner-sub" style="margin-top:3px;">🌐 ${escapeHtml(loc.errorMessage)} (GPS Off)</div>`
           : '';
+      const speedChip =
+        loc.speed != null && loc.speed > 0.3 ? ` · ${(loc.speed * 3.6).toFixed(1)} km/h` : '';
       const motionLine = hasCoords && !isIp
-        ? `<div class="partner-sub" style="margin-top:3px;">${motion.icon} <strong>${escapeHtml(motion.label)}</strong> · 👣 ${escapeHtml(loc.steps || 0)} steps · 📏 ${escapeHtml(formatDistance(loc.distanceMeters))}</div>`
+        ? `<div class="partner-sub" style="margin-top:3px;">${motion.icon} <strong>${escapeHtml(motion.label)}</strong>${escapeHtml(speedChip)} · 👣 ${escapeHtml(loc.steps || 0)} steps · 📏 ${escapeHtml(formatDistance(loc.distanceMeters))}</div>`
         : ipNoteLine;
 
       card.innerHTML = `
