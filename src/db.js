@@ -199,6 +199,30 @@ function initDefaults() {
       'INSERT INTO admins (username, password_hash) VALUES (?, ?)'
     ).run(defaultUsername, hash);
   }
+
+  // Optional auto-seed pairs from DEFAULT_USER_PAIRS env var when DB has 0 users
+  // Format: "Name1:1234+Name2:5678,Name3:2222+Name4:3333"
+  const userCount = db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
+  const seedRaw = String(process.env.DEFAULT_USER_PAIRS || '').trim();
+  if (userCount === 0 && seedRaw) {
+    const pairEntries = seedRaw.split(',').map((s) => s.trim()).filter(Boolean);
+    for (const entry of pairEntries) {
+      const parts = entry.split('+').map((s) => s.trim());
+      if (parts.length !== 2) continue;
+      const [n1, c1] = parts[0].split(':').map((s) => s.trim());
+      const [n2, c2] = parts[1].split(':').map((s) => s.trim());
+      if (n1 && n2 && isValidCode(c1) && isValidCode(c2)) {
+        try {
+          createUserPair(
+            { displayName: n1, accessCode: c1 },
+            { displayName: n2, accessCode: c2 }
+          );
+        } catch (err) {
+          console.warn('[DB] Skipping DEFAULT_USER_PAIRS entry:', err.message);
+        }
+      }
+    }
+  }
 }
 
 initDefaults();
