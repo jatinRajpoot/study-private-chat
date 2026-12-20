@@ -8,6 +8,7 @@
   const loginBtn = document.getElementById('loginBtn');
   const backToStudyBtn = document.getElementById('backToStudyBtn');
 
+  const partnerAvatarInitial = document.getElementById('partnerAvatarInitial');
   const partnerDot = document.getElementById('partnerDot');
   const partnerName = document.getElementById('partnerName');
   const partnerStatus = document.getElementById('partnerStatus');
@@ -345,10 +346,17 @@
     loadMessages();
   }
 
+  function updatePartnerAvatarInitial(targetUser) {
+    if (!partnerAvatarInitial) return;
+    const rawName = (targetUser && targetUser.displayName ? String(targetUser.displayName) : '').trim();
+    partnerAvatarInitial.textContent = rawName ? rawName[0].toUpperCase() : '?';
+  }
+
   function renderPartnerHeader() {
     const others = getOtherUsers();
     if (activeRoom === 'group') {
       partner = others.find((u) => u.online && u.isActive) || others[0] || null;
+      updatePartnerAvatarInitial(partner);
       if (others.length > 1) {
         const onlineCount = allUsers.filter((u) => u.online && u.isActive).length;
         const anyOtherOnline = others.some((u) => u.online && u.isActive);
@@ -362,6 +370,8 @@
         return;
       }
     }
+
+    updatePartnerAvatarInitial(partner);
 
     if (!partner) {
       partnerDot.classList.remove('online');

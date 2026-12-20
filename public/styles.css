@@ -549,6 +549,15 @@ body {
   color: #ffffff;
 }
 
+.avatar-initial {
+  color: #ffffff;
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  user-select: none;
+}
+
 .status-dot {
   width: 11px;
   height: 11px;
